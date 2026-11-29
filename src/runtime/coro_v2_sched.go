@@ -1413,8 +1413,9 @@ type coroDriverParkArg struct {
 
 func coroDriverParkCommit(gp *g, arg unsafe.Pointer) bool {
 	pa := (*coroDriverParkArg)(arg)
+	isStandby := pa.isStandby
 	if coroSched.idleCount.Load() >= coroWantIdleWorkers() {
-		if pa.isStandby {
+		if isStandby {
 			coroSched.standbySpawning.Store(0)
 		}
 		pa.cancelled = true
@@ -1430,7 +1431,7 @@ func coroDriverParkCommit(gp *g, arg unsafe.Pointer) bool {
 		}
 	}
 	if slotIdx < 0 {
-		if pa.isStandby {
+		if isStandby {
 			coroSched.standbySpawning.Store(0)
 		}
 		pa.cancelled = true
@@ -1438,10 +1439,11 @@ func coroDriverParkCommit(gp *g, arg unsafe.Pointer) bool {
 		return false
 	}
 	coroSched.idleCount.Add(1)
-	if pa.isStandby {
+	if isStandby {
 		coroSched.standbySpawning.Store(0)
 	}
 	// Dekker re-check after publishing our idle slot and full barrier.
+	// Note: NEVER dereference stack-allocated `pa` unless CAS reclaims `me`!
 	if coroHasWork() && coroSched.activeDriver.Load()+coroSched.startingDriver.Load() < gomaxprocs {
 		if coroSched.idleDrivers[slotIdx].CompareAndSwap(me, 0) {
 			coroSched.idleCount.Add(-1)
@@ -1452,22 +1454,15 @@ func coroDriverParkCommit(gp *g, arg unsafe.Pointer) bool {
 	return true
 }
 
-type coroRootParkArg struct {
-	root *coroTask
-	io   *coroIOState
-}
+const coroRootOwnerDone uintptr = 1
 
+// coroRootParkCommit runs on g0 during gopark. Once CompareAndSwap(0, gp)
+// succeeds, a worker finishing root may immediately goready(gp) and cause gp
+// to resume, pop its stack, and recycle root; therefore this function MUST NOT
+// touch any memory after CompareAndSwap.
 func coroRootParkCommit(gp *g, arg unsafe.Pointer) bool {
-	pa := (*coroRootParkArg)(arg)
-	me := uintptr(unsafe.Pointer(gp))
-	pa.io.rootOwner.Swap(me)
-	if pa.root.state.Load() == coroStateDone {
-		if pa.io.rootOwner.Swap(0) == me {
-			return false // root finished before finisher claimed us; cancel park
-		}
-		// Finisher already claimed me and called goready(gp); complete park cleanly.
-	}
-	return true
+	io := (*coroIOState)(arg)
+	return io.rootOwner.CompareAndSwap(0, uintptr(unsafe.Pointer(gp)))
 }
 
 func coroWakeRootOwner(root *coroTask) bool {
@@ -1475,8 +1470,8 @@ func coroWakeRootOwner(root *coroTask) bool {
 	if io == nil {
 		return false
 	}
-	gp := io.rootOwner.Swap(0)
-	if gp == 0 || (*g)(unsafe.Pointer(gp)) == getg() {
+	gp := io.rootOwner.Swap(coroRootOwnerDone)
+	if gp <= coroRootOwnerDone || (*g)(unsafe.Pointer(gp)) == getg() {
 		return false
 	}
 	goready((*g)(unsafe.Pointer(gp)), 0)
@@ -1883,9 +1878,11 @@ func coroRootStepLoop(root *coroTask, task *coroTask, startTerminal bool) (done 
 		}
 
 	handleWait:
-		// Allocate root.ioState BEFORE publishing task as Parked so a worker
-		// finishing root on another thread always observes root.ioState != nil.
+		// Allocate root.ioState and arm rootOwner=0 BEFORE publishing task as
+		// Parked so a worker finishing root on another thread always observes
+		// root.ioState != nil and cleanly synchronizes via the 3-state protocol.
 		io = root.ensureIOState()
+		io.rootOwner.Store(0)
 		if raceenabled {
 			racereleasemerge(unsafe.Pointer(task))
 		}
@@ -1898,8 +1895,7 @@ func coroRootStepLoop(root *coroTask, task *coroTask, startTerminal bool) (done 
 			}
 			coroEnsureStandbyWorker()
 			for root.state.Load() != coroStateDone {
-				arg := coroRootParkArg{root: root, io: io}
-				gopark(coroRootParkCommit, noescape(unsafe.Pointer(&arg)), waitReasonCoroutine, traceBlockGeneric, 1)
+				gopark(coroRootParkCommit, unsafe.Pointer(io), waitReasonCoroutine, traceBlockGeneric, 1)
 			}
 			if wasDriving {
 				coroSched.activeDriver.Add(1)
