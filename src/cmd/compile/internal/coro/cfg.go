@@ -1389,12 +1389,17 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 
 		g.cur = bodyBB
 		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		var elemTmp *ir.Name
+		if dsts[1] != nil {
+			elem := typecheck.Expr(ir.NewIndexExpr(pos, seqTmp, idxTmp))
+			elemTmp = g.newTemp(pos, elem.Type(), false)
+			g.emitAssign(pos, elemTmp, elem)
+		}
 		if dsts[0] != nil {
 			g.emitAssign(pos, dsts[0], idxTmp)
 		}
 		if dsts[1] != nil {
-			elem := typecheck.Expr(ir.NewIndexExpr(pos, seqTmp, idxTmp))
-			g.emitAssign(pos, dsts[1], elem)
+			g.emitAssign(pos, dsts[1], elemTmp)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1507,14 +1512,23 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 
 		g.cur = bodyBB
 		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		var keyTmp, valTmp *ir.Name
 		if dsts[0] != nil {
 			kptr := typecheck.ConvNop(keyField, types.NewPtr(xt.Key()))
-			g.emitAssign(pos, dsts[0], typecheck.Expr(ir.NewStarExpr(pos, kptr)))
+			keyTmp = g.newTemp(pos, xt.Key(), false)
+			g.emitAssign(pos, keyTmp, typecheck.Expr(ir.NewStarExpr(pos, kptr)))
 		}
 		if dsts[1] != nil {
 			elemField := typecheck.Expr(ir.NewSelectorExpr(pos, ir.OXDOT, itTmp, hiterT.Field(1).Sym))
 			vptr := typecheck.ConvNop(elemField, types.NewPtr(xt.Elem()))
-			g.emitAssign(pos, dsts[1], typecheck.Expr(ir.NewStarExpr(pos, vptr)))
+			valTmp = g.newTemp(pos, xt.Elem(), false)
+			g.emitAssign(pos, valTmp, typecheck.Expr(ir.NewStarExpr(pos, vptr)))
+		}
+		if dsts[0] != nil {
+			g.emitAssign(pos, dsts[0], keyTmp)
+		}
+		if dsts[1] != nil {
+			g.emitAssign(pos, dsts[1], valTmp)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {

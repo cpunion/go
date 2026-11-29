@@ -1242,11 +1242,29 @@ func caseU() string {
 	}
 	return fmt.Sprint("U j=", j, " ok=", ok)
 }
+func caseV() string {
+	s := []int{99}
+	v := -1
+	for s[0], v = range s {
+		runtime.Gosched()
+		break
+	}
+	return fmt.Sprint("V s0=", s[0], " v=", v)
+}
+func caseW() string {
+	m := map[int]int{7: 99}
+	v := -1
+	for m[7], v = range m {
+		runtime.Gosched()
+		break
+	}
+	return fmt.Sprint("W m7=", m[7], " v=", v)
+}
 
 func main() {
 	for _, p := range []int{1, 2, 4} {
 		runtime.GOMAXPROCS(p)
-		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN, caseO, caseP, caseQ, caseR, caseS, caseT, caseU} {
+		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN, caseO, caseP, caseQ, caseR, caseS, caseT, caseU, caseV, caseW} {
 			fmt.Println(f())
 		}
 	}
@@ -1273,7 +1291,9 @@ Q a=[7 0] x=8 t=4123
 R len=1 t=1212
 S got=7 l1=0 l2=0 t=12
 T got=7 l1=0 l2=0 t=12
-U j=5 ok=[true false false]`
+U j=5 ok=[true false false]
+V s0=0 v=99
+W m7=7 v=99`
 
 func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
@@ -1287,7 +1307,7 @@ func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 
 	caseFuncs := []string{"caseA", "caseB", "caseC", "caseD", "caseE", "caseF", "caseG",
 		"caseH", "caseI", "caseJ", "caseK", "caseL", "caseM", "caseN", "caseO", "caseP", "caseQ", "caseR",
-		"caseS", "caseT", "caseU",
+		"caseS", "caseT", "caseU", "caseV", "caseW",
 		"pause", "pairL", "suspendIndex", "result", "pairL2", "sendVal"}
 
 	// inlined lists callees that must be inlined at the call sites under test.
