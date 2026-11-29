@@ -1121,6 +1121,29 @@ func key() int { trace = trace*10 + 3; return 9 }
 //go:noinline
 func pause() int { runtime.Gosched(); trace = trace*10 + 2; return 7 }
 
+//go:noinline
+func first() int { trace = trace*10 + 1; return 0 }
+
+//go:noinline
+func suspendIndex() int { runtime.Gosched(); trace = trace*10 + 2; return 0 }
+
+//go:noinline
+func combine(a, b int) int { return a + b }
+
+//go:noinline
+func result() (int, int) { runtime.Gosched(); trace = trace*10 + 3; return 7, 8 }
+
+//go:noinline
+func pairL2(a, b int) (int, int) { runtime.Gosched(); trace = trace*10 + 3; return a + 7, b + 8 }
+
+type box struct{ base int }
+
+//go:noinline
+func getBox() *box { trace = trace*10 + 4; return &box{base: 0} }
+
+//go:noinline
+func (b *box) add(x, y int) int { return b.base + x + y }
+
 // pair is inlinable and does not suspend by itself.
 func pair(v int) (int, int) { return 1, v }
 
@@ -1152,11 +1175,36 @@ func caseK() string { trace = 0; a := [3]int{}; a[index()] = pause(); return fmt
 func caseL() string { trace = 0; x := 0; m := map[int]int{}; m[key()], x = pair(pause()); return fmt.Sprint("L m9=", m[9], " x=", x, " t=", trace) }
 func caseM() string { trace = 0; a := [3]int{}; a[index()] += pause(); return fmt.Sprint("M a=", a, " t=", trace) }
 func caseN() string { s := []int{0, 0}; old := s; s2 := []int{0, 0}; s, s[0] = s2, pause(); return fmt.Sprint("N old=", old, " s2=", s2) }
+func caseO() string {
+	trace = 0
+	var a [2]int
+	var x int
+	a[combine(first(), suspendIndex())], x = result()
+	return fmt.Sprint("O a=", a, " x=", x, " t=", trace)
+}
+func caseP() string {
+	trace = 0
+	x, y := pairL2(first(), suspendIndex())
+	return fmt.Sprint("P x=", x, " y=", y, " t=", trace)
+}
+func caseQ() string {
+	trace = 0
+	var a [2]int
+	var x int
+	a[getBox().add(first(), suspendIndex())], x = result()
+	return fmt.Sprint("Q a=", a, " x=", x, " t=", trace)
+}
+func caseR() string {
+	trace = 0
+	arr := [2]int{first(), suspendIndex()}
+	s := arr[first() : 1+suspendIndex()]
+	return fmt.Sprint("R len=", len(s), " t=", trace)
+}
 
 func main() {
 	for _, p := range []int{1, 2, 4} {
 		runtime.GOMAXPROCS(p)
-		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN} {
+		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN, caseO, caseP, caseQ, caseR} {
 			fmt.Println(f())
 		}
 	}
@@ -1176,7 +1224,11 @@ J j=5 ok=[true false false]
 K a=[7 0 0] t=12
 L m9=1 x=7 t=32
 M a=[7 0 0] t=12
-N old=[7 0] s2=[0 0]`
+N old=[7 0] s2=[0 0]
+O a=[7 0] x=8 t=123
+P x=7 y=8 t=123
+Q a=[7 0] x=8 t=4123
+R len=1 t=1212`
 
 func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
@@ -1189,7 +1241,8 @@ func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 	want := strings.Repeat(multiAssignWant+"\n", 3)
 
 	caseFuncs := []string{"caseA", "caseB", "caseC", "caseD", "caseE", "caseF", "caseG",
-		"caseH", "caseI", "caseJ", "caseK", "caseL", "caseM", "caseN", "pause", "pairL"}
+		"caseH", "caseI", "caseJ", "caseK", "caseL", "caseM", "caseN", "caseO", "caseP", "caseQ", "caseR",
+		"pause", "pairL", "suspendIndex", "result", "pairL2"}
 
 	// inlined lists callees that must be inlined at the call sites under test.
 	// Under -d=coro=4, AnalyzePreserve keeps suspending callees such as pairS

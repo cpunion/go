@@ -589,7 +589,12 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 
 	case ir.OSEND:
 		sn := n.(*ir.SendStmt)
-		ch := g.flattenExpr(sn.Chan)
+		var ch ir.Node
+		if g.exprHasSuspend(sn.Value) {
+			ch = g.spillBeforeSuspend(sn.Chan)
+		} else {
+			ch = g.flattenExpr(sn.Chan)
+		}
 		val := g.flattenExpr(sn.Value)
 		g.emitChanSend(sn.Pos(), ch, val)
 		return
@@ -784,7 +789,11 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			}
 		}
 		idx := al.Rhs[0].(*ir.IndexExpr)
-		idx.X = g.flattenExpr(idx.X)
+		if g.exprHasSuspend(idx.Index) {
+			idx.X = g.spillBeforeSuspend(idx.X)
+		} else {
+			idx.X = g.flattenExpr(idx.X)
+		}
 		idx.Index = g.flattenExpr(idx.Index)
 		g.emit(al)
 		return
@@ -1001,14 +1010,21 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 	g.lowerInit(call)
 	if kind := matchStdlibIO(call); kind != ioNone {
 		sel := call.Fun.(*ir.SelectorExpr)
-		var recv, buf ir.Node
+		var recvNode, bufNode ir.Node
 		if sel.Op() == ir.OMETHEXPR {
-			recv = g.flattenExpr(call.Args[0])
-			buf = g.flattenExpr(call.Args[1])
+			recvNode = call.Args[0]
+			bufNode = call.Args[1]
 		} else {
-			recv = g.flattenExpr(sel.X)
-			buf = g.flattenExpr(call.Args[0])
+			recvNode = sel.X
+			bufNode = call.Args[0]
 		}
+		var recv ir.Node
+		if g.exprHasSuspend(bufNode) {
+			recv = g.spillBeforeSuspend(recvNode)
+		} else {
+			recv = g.flattenExpr(recvNode)
+		}
+		buf := g.flattenExpr(bufNode)
 		g.needIO = true
 		var nDst, errDst ir.Node
 		if len(dsts) > 0 {
@@ -1034,7 +1050,12 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 
 	if kind := matchIfaceIO(call); kind != ioNone {
 		sel := call.Fun.(*ir.SelectorExpr)
-		recv := g.flattenExpr(sel.X)
+		var recv ir.Node
+		if g.exprHasSuspend(call.Args[0]) {
+			recv = g.spillBeforeSuspend(sel.X)
+		} else {
+			recv = g.flattenExpr(sel.X)
+		}
 		buf := g.flattenExpr(call.Args[0])
 		g.needIO = true
 		g.needIfaceIO = true
@@ -1126,39 +1147,73 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 		g.needDynAwait = true
 		var dynRecv, dynFun ir.Node
 		var dynArgs []ir.Node
+		var rawArgs []ir.Node
+		if call.Op() == ir.OCALLFUNC && isCrossPkgMethExprCall(call) {
+			rawArgs = call.Args[1:]
+		} else {
+			rawArgs = call.Args
+		}
+		lastSusp := g.lastSuspendingIndex(rawArgs)
 		switch call.Op() {
 		case ir.OCALLINTER:
 			sel := call.Fun.(*ir.SelectorExpr)
-			dynRecv = g.flattenExpr(sel.X)
+			if lastSusp >= 0 {
+				dynRecv = g.spillBeforeSuspend(sel.X)
+			} else {
+				dynRecv = g.flattenExpr(sel.X)
+			}
 		case ir.OCALLMETH:
 			sel := call.Fun.(*ir.SelectorExpr)
-			recv := g.flattenExpr(sel.X)
-			if sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil {
-				wantT := sel.Selection.Type.Recv().Type
-				if wantT.IsPtr() && !recv.Type().IsPtr() {
-					if nm, ok := recv.(*ir.Name); ok && nm.Canonical().Class == ir.PAUTO && nm.Canonical().Curfn == g.fn {
-						g.pinnedLocals[nm.Canonical()] = true
+			var recv ir.Node
+			needAddr := sel.Selection != nil && sel.Selection.Type != nil &&
+				sel.Selection.Type.Recv() != nil && sel.Selection.Type.Recv().Type.IsPtr() &&
+				!sel.X.Type().IsPtr()
+			if needAddr {
+				recv = g.snapshotLValue(sel.X, false)
+				if nm, ok := recv.(*ir.Name); ok && nm.Canonical().Class == ir.PAUTO && nm.Canonical().Curfn == g.fn {
+					g.pinnedLocals[nm.Canonical()] = true
+				}
+				recv = typecheck.NodAddrAt(pos, recv)
+				if lastSusp >= 0 {
+					recv = g.spillBeforeSuspend(recv)
+				}
+			} else {
+				if lastSusp >= 0 {
+					recv = g.spillBeforeSuspend(sel.X)
+				} else {
+					recv = g.flattenExpr(sel.X)
+				}
+				if sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil {
+					wantT := sel.Selection.Type.Recv().Type
+					if !wantT.IsPtr() && recv.Type().IsPtr() {
+						recv = typecheck.Expr(ir.NewStarExpr(pos, recv))
+						if lastSusp >= 0 {
+							recv = g.spillBeforeSuspend(recv)
+						}
 					}
-					recv = typecheck.NodAddrAt(pos, recv)
-				} else if !wantT.IsPtr() && recv.Type().IsPtr() {
-					recv = typecheck.Expr(ir.NewStarExpr(pos, recv))
 				}
 			}
 			dynRecv = recv
 		case ir.OCALLFUNC:
 			if isCrossPkgMethExprCall(call) {
-				dynRecv = g.flattenExpr(call.Args[0])
-				dynArgs = make([]ir.Node, len(call.Args)-1)
-				for i, a := range call.Args[1:] {
-					dynArgs[i] = g.flattenExpr(a)
+				if lastSusp >= 0 {
+					dynRecv = g.spillBeforeSuspend(call.Args[0])
+				} else {
+					dynRecv = g.flattenExpr(call.Args[0])
 				}
 			} else if !isStaticFuncName(call.Fun) {
-				dynFun = g.flattenExpr(call.Fun)
+				if lastSusp >= 0 {
+					dynFun = g.spillBeforeSuspend(call.Fun)
+				} else {
+					dynFun = g.flattenExpr(call.Fun)
+				}
 			}
 		}
-		if dynArgs == nil {
-			dynArgs = make([]ir.Node, len(call.Args))
-			for i, a := range call.Args {
+		dynArgs = make([]ir.Node, len(rawArgs))
+		for i, a := range rawArgs {
+			if i < lastSusp {
+				dynArgs[i] = g.spillBeforeSuspend(a)
+			} else {
 				dynArgs[i] = g.flattenExpr(a)
 			}
 		}
@@ -1207,11 +1262,20 @@ func (g *funcCFG) collectCalleeArgs(call *ir.CallExpr, callee *ir.Func) []ir.Nod
 		}
 	}
 	// If method call (ODOTMETH), pass receiver next.
+	lastSusp := g.lastSuspendingIndex(call.Args)
 	if sel, ok := call.Fun.(*ir.SelectorExpr); ok && sel.Op() == ir.ODOTMETH {
-		args = append(args, g.flattenExpr(sel.X))
+		if lastSusp >= 0 {
+			args = append(args, g.spillBeforeSuspend(sel.X))
+		} else {
+			args = append(args, g.flattenExpr(sel.X))
+		}
 	}
-	for _, a := range call.Args {
-		args = append(args, g.flattenExpr(a))
+	for i, a := range call.Args {
+		if i < lastSusp {
+			args = append(args, g.spillBeforeSuspend(a))
+		} else {
+			args = append(args, g.flattenExpr(a))
+		}
 	}
 	return args
 }
@@ -1826,15 +1890,59 @@ func (g *funcCFG) flattenLValue(n ir.Node) ir.Node {
 	return n
 }
 
+// lastSuspendingIndex returns the highest index in nodes whose expression may
+// suspend, or -1 if none may suspend.
+func (g *funcCFG) lastSuspendingIndex(nodes []ir.Node) int {
+	last := -1
+	for i, n := range nodes {
+		if g.exprHasSuspend(n) {
+			last = i
+		}
+	}
+	return last
+}
+
+// spillBeforeSuspend evaluates n now and stores its value in a temp so that a
+// subsequent suspending subexpression cannot reorder side effects or observe
+// later mutations to variables read by n.
+func (g *funcCFG) spillBeforeSuspend(n ir.Node) ir.Node {
+	fe := g.flattenExpr(n)
+	if fe == nil || fe.Type() == nil || fe.Type().IsUntyped() || fe.Type().IsResults() {
+		return fe
+	}
+	switch fe.Op() {
+	case ir.OLITERAL, ir.ONIL:
+		return fe
+	case ir.ONAME:
+		if nm := fe.(*ir.Name); nm.Class == ir.PFUNC {
+			return fe
+		}
+	}
+	tmp := g.newTemp(n.Pos(), fe.Type(), false)
+	g.emitAssign(n.Pos(), tmp, fe)
+	return tmp
+}
+
 func (g *funcCFG) flattenCallArgs(call *ir.CallExpr) *ir.CallExpr {
 	g.lowerInit(call)
-	if sel, ok := call.Fun.(*ir.SelectorExpr); ok && g.exprHasSuspend(sel.X) {
-		sel.X = g.flattenExpr(sel.X)
-	} else if g.exprHasSuspend(call.Fun) {
-		call.Fun = g.flattenExpr(call.Fun)
+	lastSusp := g.lastSuspendingIndex(call.Args)
+	if sel, ok := call.Fun.(*ir.SelectorExpr); ok && (sel.Op() == ir.ODOTMETH || sel.Op() == ir.ODOTINTER) {
+		if lastSusp >= 0 {
+			sel.X = g.spillBeforeSuspend(sel.X)
+		} else if g.exprHasSuspend(sel.X) {
+			sel.X = g.flattenExpr(sel.X)
+		}
+	} else if call.Fun != nil && call.Fun.Op() != ir.OMETHEXPR && !isStaticFuncName(call.Fun) {
+		if lastSusp >= 0 {
+			call.Fun = g.spillBeforeSuspend(call.Fun)
+		} else if g.exprHasSuspend(call.Fun) {
+			call.Fun = g.flattenExpr(call.Fun)
+		}
 	}
 	for i, a := range call.Args {
-		if g.exprHasSuspend(a) {
+		if i < lastSusp {
+			call.Args[i] = g.spillBeforeSuspend(a)
+		} else if g.exprHasSuspend(a) {
 			call.Args[i] = g.flattenExpr(a)
 		}
 	}
@@ -1881,14 +1989,32 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 		return res
 
 	case *ir.BinaryExpr:
-		lx := g.flattenExpr(x.X)
 		if g.exprHasSuspend(x.Y) {
-			lt := g.newTemp(pos, lx.Type(), false)
-			g.emitAssign(pos, lt, lx)
-			lx = lt
+			x.X = g.spillBeforeSuspend(x.X)
+		} else {
+			x.X = g.flattenExpr(x.X)
 		}
-		x.X = lx
 		x.Y = g.flattenExpr(x.Y)
+		return x
+
+	case *ir.AddStringExpr:
+		lastSusp := g.lastSuspendingIndex(x.List)
+		for i, e := range x.List {
+			if i < lastSusp {
+				x.List[i] = g.spillBeforeSuspend(e)
+			} else if g.exprHasSuspend(e) {
+				x.List[i] = g.flattenExpr(e)
+			}
+		}
+		return x
+
+	case *ir.MakeExpr:
+		if g.exprHasSuspend(x.Cap) {
+			x.Len = g.spillBeforeSuspend(x.Len)
+		} else {
+			x.Len = g.flattenExpr(x.Len)
+		}
+		x.Cap = g.flattenExpr(x.Cap)
 		return x
 
 	case *ir.ConvExpr:
@@ -1900,31 +2026,69 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 		return x
 
 	case *ir.IndexExpr:
-		lx := g.flattenExpr(x.X)
 		if g.exprHasSuspend(x.Index) {
-			lt := g.newTemp(pos, lx.Type(), false)
-			g.emitAssign(pos, lt, lx)
-			lx = lt
+			x.X = g.spillBeforeSuspend(x.X)
+		} else {
+			x.X = g.flattenExpr(x.X)
 		}
-		x.X = lx
 		x.Index = g.flattenExpr(x.Index)
 		return x
 
 	case *ir.SliceExpr:
-		x.X = g.flattenExpr(x.X)
-		x.Low = g.flattenExpr(x.Low)
-		x.High = g.flattenExpr(x.High)
+		lowSusp := g.exprHasSuspend(x.Low)
+		highSusp := g.exprHasSuspend(x.High)
+		maxSusp := g.exprHasSuspend(x.Max)
+		if lowSusp || highSusp || maxSusp {
+			if x.X.Type() != nil && x.X.Type().IsArray() {
+				// Preserve addressability of sliced arrays while evaluating any
+				// calls in nested index/pointer operands before later bounds.
+				x.X = g.snapshotLValue(x.X, false)
+			} else {
+				x.X = g.spillBeforeSuspend(x.X)
+			}
+		} else {
+			x.X = g.flattenExpr(x.X)
+		}
+		if x.Low != nil {
+			if highSusp || maxSusp {
+				x.Low = g.spillBeforeSuspend(x.Low)
+			} else {
+				x.Low = g.flattenExpr(x.Low)
+			}
+		}
+		if x.High != nil {
+			if maxSusp {
+				x.High = g.spillBeforeSuspend(x.High)
+			} else {
+				x.High = g.flattenExpr(x.High)
+			}
+		}
 		x.Max = g.flattenExpr(x.Max)
 		return x
 
 	case *ir.CompLitExpr:
+		lastSusp := g.lastSuspendingIndex(x.List)
 		for i, e := range x.List {
 			if kv, ok := e.(*ir.KeyExpr); ok {
-				kv.Key = g.flattenExpr(kv.Key)
-				kv.Value = g.flattenExpr(kv.Value)
+				if i < lastSusp || g.exprHasSuspend(kv.Value) {
+					kv.Key = g.spillBeforeSuspend(kv.Key)
+				} else {
+					kv.Key = g.flattenExpr(kv.Key)
+				}
+				if i < lastSusp {
+					kv.Value = g.spillBeforeSuspend(kv.Value)
+				} else {
+					kv.Value = g.flattenExpr(kv.Value)
+				}
 			} else if sv, ok := e.(*ir.StructKeyExpr); ok {
-				sv.Value = g.flattenExpr(sv.Value)
-			} else {
+				if i < lastSusp {
+					sv.Value = g.spillBeforeSuspend(sv.Value)
+				} else {
+					sv.Value = g.flattenExpr(sv.Value)
+				}
+			} else if i < lastSusp {
+				x.List[i] = g.spillBeforeSuspend(e)
+			} else if g.exprHasSuspend(e) {
 				x.List[i] = g.flattenExpr(e)
 			}
 		}
@@ -1942,7 +2106,7 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 		return g.flattenExpr(x.X)
 
 	case *ir.AddrExpr:
-		x.X = g.flattenLValue(x.X)
+		x.X = g.snapshotLValue(x.X, false)
 		return x
 
 	case *ir.StarExpr:
