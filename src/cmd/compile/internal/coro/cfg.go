@@ -112,15 +112,16 @@ type basicBlock struct {
 }
 
 type funcCFG struct {
-	plan         *Plan
-	info         *FuncInfo
-	fn           *ir.Func
-	blocks       []*basicBlock
-	cur          *basicBlock
-	temps        []*ir.Name
-	pinnedLocals map[*ir.Name]bool
-	tempSeq      int
-	resumeSeq    uint32
+	plan          *Plan
+	info          *FuncInfo
+	fn            *ir.Func
+	blocks        []*basicBlock
+	cur           *basicBlock
+	temps         []*ir.Name
+	pinnedLocals  map[*ir.Name]bool
+	internalTemps map[*ir.Name]bool
+	tempSeq       int
+	resumeSeq     uint32
 
 	// Labels and loop/switch break/continue targets.
 	labels        map[*types.Sym]*basicBlock
@@ -164,6 +165,7 @@ func buildCFG(plan *Plan, info *FuncInfo) *funcCFG {
 		info:          info,
 		fn:            info.Orig,
 		pinnedLocals:  make(map[*ir.Name]bool),
+		internalTemps: make(map[*ir.Name]bool),
 		labels:        make(map[*types.Sym]*basicBlock),
 		labelBreak:    make(map[*types.Sym]*basicBlock),
 		labelContinue: make(map[*types.Sym]*basicBlock),
@@ -515,6 +517,13 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 		g.terminate(blockTerm{kind: termGoto, pos: br.Pos(), target: target})
 		return
 
+	case ir.OTAILCALL:
+		// Lower admitted I/O wrappers as a normal multi-result return.
+		// Tail-branching out of resume would expose the original ABI.
+		call := n.(*ir.TailCallStmt).Call
+		g.lowerStmt(ir.NewReturnStmt(n.Pos(), []ir.Node{call}), nil)
+		return
+
 	case ir.ORETURN:
 		ret := n.(*ir.ReturnStmt)
 		sig := g.fn.Type()
@@ -523,6 +532,17 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			// Evaluate all return expressions before writing to result fields.
 			if len(ret.Results) == 1 && len(results) > 1 {
 				// Multi-value return: `return f()`
+				if ic, ok := ret.Results[0].(*ir.InlinedCallExpr); ok && g.nodeHasSuspend(ic) {
+					g.lowerInit(ic)
+					g.lowerStmts(ic.Body)
+					for i, r := range results {
+						if i < len(ic.ReturnVars) {
+							g.emitAssign(ret.Pos(), g.resultName(ret.Pos(), i, r), g.flattenExpr(ic.ReturnVars[i]))
+						}
+					}
+					g.terminate(blockTerm{kind: termReturn, pos: ret.Pos()})
+					return
+				}
 				call, ok := ret.Results[0].(*ir.CallExpr)
 				if ok && g.isMultiLowerCall(call) {
 					dsts := make([]ir.Node, len(results))
@@ -688,8 +708,26 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 		g.emitChanRecv(al.Pos(), ch, dst, okDst)
 		return
 
+	case ir.OINLCALL:
+		inl := n.(*ir.InlinedCallExpr)
+		// Statement-level OINLCALL discards ReturnVars; flatten its Body into
+		// the CFG so both internal suspensions and frame-resident ReturnVars
+		// are handled cleanly.
+		g.lowerStmts(inl.Body)
+		return
+
 	case ir.OAS2FUNC:
 		al := n.(*ir.AssignListStmt)
+		if ic, ok := al.Rhs[0].(*ir.InlinedCallExpr); ok && g.nodeHasSuspend(ic) {
+			g.lowerInit(ic)
+			g.lowerStmts(ic.Body)
+			for i, l := range al.Lhs {
+				if !ir.IsBlank(l) && i < len(ic.ReturnVars) {
+					g.emitAssign(al.Pos(), g.flattenLValue(l), g.flattenExpr(ic.ReturnVars[i]))
+				}
+			}
+			return
+		}
 		call, ok := al.Rhs[0].(*ir.CallExpr)
 		if ok && g.isMultiLowerCall(call) {
 			dsts := make([]ir.Node, len(al.Lhs))
@@ -707,7 +745,40 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 		g.emit(al)
 		return
 
-	case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2MAPR:
+	case ir.OAS2DOTTYPE:
+		al := n.(*ir.AssignListStmt)
+		if !g.nodeHasSuspend(al) {
+			g.emit(al)
+			return
+		}
+		for i, l := range al.Lhs {
+			if !ir.IsBlank(l) {
+				al.Lhs[i] = g.flattenLValue(l)
+			}
+		}
+		dt := al.Rhs[0].(*ir.TypeAssertExpr)
+		dt.X = g.flattenExpr(dt.X)
+		g.emit(al)
+		return
+
+	case ir.OAS2MAPR:
+		al := n.(*ir.AssignListStmt)
+		if !g.nodeHasSuspend(al) {
+			g.emit(al)
+			return
+		}
+		for i, l := range al.Lhs {
+			if !ir.IsBlank(l) {
+				al.Lhs[i] = g.flattenLValue(l)
+			}
+		}
+		idx := al.Rhs[0].(*ir.IndexExpr)
+		idx.X = g.flattenExpr(idx.X)
+		idx.Index = g.flattenExpr(idx.Index)
+		g.emit(al)
+		return
+
+	case ir.OAS2:
 		al := n.(*ir.AssignListStmt)
 		need := false
 		for _, r := range al.Rhs {
@@ -794,7 +865,17 @@ func (g *funcCFG) resultName(pos src.XPos, idx int, fld *types.Field) *ir.Name {
 }
 
 func (g *funcCFG) emitAssign(pos src.XPos, lhs, rhs ir.Node) {
-	if lhs == nil || ir.IsBlank(lhs) {
+	if lhs == nil {
+		return
+	}
+	if ir.IsBlank(lhs) {
+		// Preserve side effects in `_ = rhs` (e.g. `_ = enc.Encode(suspendingCall())`).
+		if rhs == nil || rhs.Op() == ir.ONAME || rhs.Op() == ir.OLITERAL {
+			return
+		}
+		as := ir.NewAssignStmt(pos, ir.BlankNode, rhs)
+		as.SetTypecheck(1)
+		g.emit(as)
 		return
 	}
 	if rhs.Type() != nil && lhs.Type() != nil && !types.Identical(rhs.Type(), lhs.Type()) {
@@ -904,6 +985,7 @@ func (g *funcCFG) lowerStandaloneCall(call *ir.CallExpr) bool {
 }
 
 func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node) {
+	g.lowerInit(call)
 	if kind := matchStdlibIO(call); kind != ioNone {
 		sel := call.Fun.(*ir.SelectorExpr)
 		var recv, buf ir.Node
@@ -1030,6 +1112,7 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 		g.needAwaitChild = true
 		g.needDynAwait = true
 		var dynRecv, dynFun ir.Node
+		var dynArgs []ir.Node
 		switch call.Op() {
 		case ir.OCALLINTER:
 			sel := call.Fun.(*ir.SelectorExpr)
@@ -1050,13 +1133,21 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 			}
 			dynRecv = recv
 		case ir.OCALLFUNC:
-			if _, isStatic := call.Fun.(*ir.Name); !isStatic {
+			if isCrossPkgMethExprCall(call) {
+				dynRecv = g.flattenExpr(call.Args[0])
+				dynArgs = make([]ir.Node, len(call.Args)-1)
+				for i, a := range call.Args[1:] {
+					dynArgs[i] = g.flattenExpr(a)
+				}
+			} else if !isStaticFuncName(call.Fun) {
 				dynFun = g.flattenExpr(call.Fun)
 			}
 		}
-		dynArgs := make([]ir.Node, len(call.Args))
-		for i, a := range call.Args {
-			dynArgs[i] = g.flattenExpr(a)
+		if dynArgs == nil {
+			dynArgs = make([]ir.Node, len(call.Args))
+			for i, a := range call.Args {
+				dynArgs[i] = g.flattenExpr(a)
+			}
 		}
 		sig := call.Fun.Type()
 		resFields := sig.Results()
@@ -1313,6 +1404,7 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.emitAssign(pos, mapTmp, xExpr)
 		hiterT := reflectdata.MapIterType()
 		itTmp := g.newTemp(pos, hiterT, true)
+		g.internalTemps[itTmp] = true
 		startFn := typecheck.LookupRuntime("mapIterStart", xt.Key(), xt.Elem(), hiterT)
 		startCall := typecheck.Call(pos, startFn, []ir.Node{
 			reflectdata.TypePtrAt(pos, xt),
@@ -1751,6 +1843,13 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 
 	case *ir.StarExpr:
 		x.X = g.flattenExpr(x.X)
+		return x
+
+	case *ir.InlinedCallExpr:
+		g.lowerStmts(x.Body)
+		if len(x.ReturnVars) == 1 {
+			return g.flattenExpr(x.ReturnVars[0])
+		}
 		return x
 
 	case *ir.TypeAssertExpr:

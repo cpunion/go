@@ -6,10 +6,14 @@
 
 package runtime
 
-import "unsafe"
+import (
+	"internal/runtime/atomic"
+	"unsafe"
+)
 
 type coroIOState struct {
 	chanOK          *bool
+	rootOwner       atomic.Uintptr
 	sleepTimer      *timer
 	selectCases     []scase
 	selectLockOrder []uint16
@@ -29,10 +33,10 @@ func (task *coroTask) ensureIOState() *coroIOState {
 	return task.ioState
 }
 
-func coroNetpollHasReady() bool                                   { return false }
-func coroDrainNetpollOne() *coroTask                              { return nil }
+func coroNetpollHasReady() bool                      { return false }
+func coroDrainNetpollOne() *coroTask                 { return nil }
 func coroTryPollParkedIO(e1, e2 *coroTask) *coroTask { return nil }
-func coroCompleteIO(task *coroTask) bool                          { return false }
+func coroCompleteIO(task *coroTask) bool             { return false }
 
 //go:nowritebarrier
 func coroNetpollWake(taskPtr uintptr) *g { return nil }

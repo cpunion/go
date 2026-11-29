@@ -34,3 +34,14 @@ func coroTracebackAll() {}
 
 //go:nowritebarrier
 func coroNetpollWake(taskPtr uintptr) *g { return nil }
+
+//go:nosplit
+func coroShouldSuspendDriver(reason waitReason) bool { return false }
+
+//go:nosplit
+func coroDriverSuspend() {}
+
+//go:nosplit
+func coroDriverResume() {}
+
+func coroDriverOnPark() {}

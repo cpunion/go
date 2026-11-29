@@ -65,11 +65,12 @@ const (
 
 // Plan summarizes coroutine analysis results for a package.
 type Plan struct {
-	Pkg        *ir.Package
-	Funcs      []*ir.Func
-	Lowered    map[*ir.Func]*FuncInfo
-	SkipReason map[*ir.Func]string
-	HasSuspend map[*ir.Func]bool
+	Pkg         *ir.Package
+	Funcs       []*ir.Func
+	Lowered     map[*ir.Func]*FuncInfo
+	SkipReason  map[*ir.Func]string
+	HasSuspend  map[*ir.Func]bool
+	postRebinds []func()
 }
 
 // FuncInfo holds lowering metadata for one lowered function.
@@ -83,7 +84,8 @@ type FuncInfo struct {
 	ResCopyFn  *ir.Func // result copier + frame release for cross-pkg/dynamic await
 
 	// Capture metadata for closures (indexed matching Orig.ClosureVars).
-	CapByRef []bool
+	CapByRef          []bool
+	closureKeepsFrame bool // a closure value retains a pointer to this frame
 
 	// Frame field indices (populated by frame.go).
 	StateField  *types.Field
@@ -212,6 +214,13 @@ func analyze(pkg *ir.Package) *Plan {
 				return
 			}
 			switch n.Op() {
+			case ir.OTAILCALL:
+				// The ordinary tail ABI cannot directly return a resume action.
+				// Only translate calls with an explicit suspension protocol here.
+				call := n.(*ir.TailCallStmt).Call
+				if matchStdlibAccept(call) == acceptNone && matchIfaceIO(call) == ioNone && matchStdlibIO(call) == ioNone {
+					p.SkipReason[fn] = "tail call"
+				}
 			case ir.OSEND, ir.ORECV, ir.OAS2RECV, ir.OSELECT, ir.OGO:
 				p.HasSuspend[fn] = true
 			case ir.ORANGE:
@@ -339,20 +348,40 @@ func basicIneligibleReason(fn *ir.Func) string {
 	}
 	if fn.Type() != nil && fn.Type().HasShape() {
 		// Generic shape functions lower cleanly with DUPOK frame/factory/resume
-		// symbols, except for range-over-shape-map which requires a dictionary
-		// runtime map type instead of reflectdata.TypePtrAt.
-		hasShapeMapRange := false
-		ir.VisitList(fn.Body, func(n ir.Node) {
-			if hasShapeMapRange {
-				return
-			}
-			if rn, ok := n.(*ir.RangeStmt); ok && rn.X != nil && rn.X.Type() != nil &&
-				rn.X.Type().IsMap() && rn.X.Type().HasShape() {
-				hasShapeMapRange = true
-			}
-		})
-		if hasShapeMapRange {
-			return "generic shape map range"
+		// symbols unless they rely on a dictionary parameter (`.dict`) or
+		// shape-map iteration, which require dictionary-aware escape/SSA state.
+		hasUnsupportedShape := false
+		var checkBody func(ir.Nodes)
+		checkBody = func(stmts ir.Nodes) {
+			ir.VisitList(stmts, func(n ir.Node) {
+				if hasUnsupportedShape {
+					return
+				}
+				switch x := n.(type) {
+				case *ir.RangeStmt:
+					if x.X != nil && x.X.Type() != nil && x.X.Type().IsMap() && x.X.Type().HasShape() {
+						hasUnsupportedShape = true
+					}
+				case *ir.Name:
+					if x.Sym() != nil && x.Sym().Name == ".dict" {
+						hasUnsupportedShape = true
+					}
+				case *ir.ClosureExpr:
+					if x.Func != nil {
+						for _, cv := range x.Func.ClosureVars {
+							if cv.Sym() != nil && cv.Sym().Name == ".dict" {
+								hasUnsupportedShape = true
+								return
+							}
+						}
+						checkBody(x.Func.Body)
+					}
+				}
+			})
+		}
+		checkBody(fn.Body)
+		if hasUnsupportedShape {
+			return "generic shape"
 		}
 	}
 	return ""
@@ -650,6 +679,36 @@ func isEligibleExternalPkg(pkgPath string) bool {
 	return true
 }
 
+// isCrossPkgMethExprCall reports whether call is a fixed method call
+// `T.M(recv, args...)` (OCALLFUNC with OMETHEXPR, produced by FixMethodCall)
+// targeting a concrete type in an eligible external package.
+func isCrossPkgMethExprCall(call *ir.CallExpr) bool {
+	if call == nil || call.Op() != ir.OCALLFUNC || call.GoDefer || call.IsDDD || len(call.Args) < 1 {
+		return false
+	}
+	sel, ok := call.Fun.(*ir.SelectorExpr)
+	if !ok || sel.Op() != ir.OMETHEXPR || sel.Sel == nil {
+		return false
+	}
+	sig := call.Fun.Type()
+	if sig == nil || sig.Kind() != types.TFUNC || sig.IsVariadic() || sig.HasShape() || len(call.Args) != len(sig.Params()) {
+		return false
+	}
+	recvT := sig.Params()[0].Type
+	if recvT == nil {
+		return false
+	}
+	baseT := recvT
+	if baseT.IsPtr() {
+		baseT = baseT.Elem()
+	}
+	if baseT == nil || baseT.IsInterface() || baseT.HasShape() ||
+		baseT.Sym() == nil || baseT.Sym().Pkg == nil || baseT.Sym().Pkg == types.LocalPkg {
+		return false
+	}
+	return isEligibleExternalPkg(baseT.Sym().Pkg.Path)
+}
+
 // isEligibleDynAwaitCall reports whether a synchronous call inside a lowered
 // function may dynamically resolve to a lowered coroutine in runtime.coroCallables.
 func isEligibleDynAwaitCall(call *ir.CallExpr) bool {
@@ -675,6 +734,10 @@ func isEligibleDynAwaitCall(call *ir.CallExpr) bool {
 		}
 		switch fn := call.Fun.(type) {
 		case *ir.Name:
+			if fn.Class != ir.PFUNC {
+				// Local, parameter, closure, or global function variable.
+				return true
+			}
 			if fn.Sym() == nil || fn.Sym().Pkg == nil || fn.Sym().Pkg == types.LocalPkg {
 				return false
 			}
@@ -683,7 +746,7 @@ func isEligibleDynAwaitCall(call *ir.CallExpr) bool {
 			return false
 		default:
 			if sel, ok := call.Fun.(*ir.SelectorExpr); ok && sel.Op() == ir.OMETHEXPR {
-				return false
+				return isCrossPkgMethExprCall(call)
 			}
 			// Dynamic function variable/expression.
 			return true
@@ -722,6 +785,12 @@ func disqualifyingCallReason(call *ir.CallExpr) string {
 		case "cgocall", "asmcgocall":
 			return "calls cgo"
 		case "LockOSThread", "UnlockOSThread", "ReadMemStats", "SetFinalizer":
+			return "calls runtime host op"
+		}
+	case "os/signal":
+		// The runtime's signal receive loop waits indefinitely on an OS
+		// note; it must run on its dedicated ordinary goroutine.
+		if name == "signal_recv" {
 			return "calls runtime host op"
 		}
 	case "runtime/debug":

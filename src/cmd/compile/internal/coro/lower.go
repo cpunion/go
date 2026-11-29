@@ -63,14 +63,22 @@ func (p *Plan) lowerAll() (int, int, []string) {
 	for _, info := range lowered {
 		g := cfgs[info]
 		p.emitResumeBody(info, g, deadClo, escapedLoweredClo)
-		p.emitFactoryBody(info)
 		p.rewritePublicWrapper(info)
 		p.emitCallableAdapter(info)
 	}
 	// Rebind any lowered closure that escaped as a value inside a lowered parent
-	// now that its public wrapper body has been emitted.
+	// (or inside an unlowered intermediate closure) now that all public wrapper
+	// bodies have been emitted.
 	for clo, parentRW := range escapedLoweredClo {
 		parentRW.rebindNestedClosure(clo)
+	}
+	for i := 0; i < len(p.postRebinds); i++ {
+		p.postRebinds[i]()
+	}
+
+	// Closure rebinding determines which frames can outlive their task.
+	for _, info := range lowered {
+		p.emitFactoryBody(info)
 	}
 
 	// Stage 4c: emit synthetic package init registering dynamic callables.
@@ -145,10 +153,17 @@ func (p *Plan) emitFactoryBody(info *FuncInfo) {
 	fac := info.FactoryFn
 	pos := info.Orig.Pos()
 	ir.WithFunc(fac, func() {
-		// frame := runtime.coroAlloc(typePtr(FrameType))
-		allocCall := typecheck.Call(pos, typecheck.LookupRuntime("coroAlloc"), []ir.Node{
-			reflectdata.TypePtrAt(pos, info.FrameType),
-		}, false)
+		var allocCall ir.Node
+		if info.closureKeepsFrame {
+			// A closure may still read this frame after coroReleaseFrame.
+			// A zeroed, typed Go allocation has no coroFlagPooled.
+			obj := typecheck.Expr(ir.NewUnaryExpr(pos, ir.ONEW, ir.TypeNode(info.FrameType)))
+			allocCall = typecheck.ConvNop(obj, types.Types[types.TUNSAFEPTR])
+		} else {
+			allocCall = typecheck.Call(pos, typecheck.LookupRuntime("coroAlloc"), []ir.Node{
+				reflectdata.TypePtrAt(pos, info.FrameType),
+			}, false)
+		}
 		frameVar := newLocal(fac, pos, ".frame", types.Types[types.TUNSAFEPTR])
 		fac.Body.Append(assignNode(pos, frameVar, allocCall))
 
@@ -583,6 +598,11 @@ func (rw *bodyRewriter) emitStmt(stmt ir.Node) {
 	rw.rf.Body.Append(typecheck.Stmt(rw.rewriteNode(stmt)))
 }
 
+func isStaticFuncName(n ir.Node) bool {
+	nm, ok := n.(*ir.Name)
+	return ok && nm.Class == ir.PFUNC
+}
+
 func isGoDeferWrapper(fn *ir.Func) bool {
 	if fn == nil || !fn.Wrapper() || fn.Sym() == nil {
 		return false
@@ -679,6 +699,10 @@ func (rw *bodyRewriter) emitGoStmt(goSt *ir.GoDeferStmt) {
 	if call.Op() == ir.OCALLFUNC && !call.IsDDD && !call.Fun.Type().IsVariadic() && !call.Fun.Type().HasShape() {
 		switch fn := call.Fun.(type) {
 		case *ir.Name:
+			if fn.Class != ir.PFUNC {
+				rw.emitDynamicFuncGo(pos, call)
+				return
+			}
 			if fn.Sym() != nil && fn.Sym().Pkg != nil && fn.Sym().Pkg != types.LocalPkg && isEligibleExternalPkg(fn.Sym().Pkg.Path) {
 				rw.emitDynamicFuncGo(pos, call)
 				return
@@ -686,7 +710,22 @@ func (rw *bodyRewriter) emitGoStmt(goSt *ir.GoDeferStmt) {
 		case *ir.ClosureExpr:
 			// local non-lowered closure -> fall through to ordinary go
 		default:
-			if sel, ok := call.Fun.(*ir.SelectorExpr); !ok || sel.Op() != ir.OMETHEXPR {
+			if sel, ok := call.Fun.(*ir.SelectorExpr); ok && sel.Op() == ir.OMETHEXPR {
+				// Fixed cross-package method call: `go T.M(recv, args...)`.
+				if !call.IsDDD && len(call.Args) >= 1 && len(call.Args) == len(call.Fun.Type().Params()) {
+					recvT := call.Fun.Type().Params()[0].Type
+					baseT := recvT
+					if baseT != nil && baseT.IsPtr() {
+						baseT = baseT.Elem()
+					}
+					if baseT != nil && !baseT.IsInterface() && !baseT.HasShape() &&
+						baseT.Sym() != nil && baseT.Sym().Pkg != nil && baseT.Sym().Pkg != types.LocalPkg &&
+						isEligibleExternalPkg(baseT.Sym().Pkg.Path) {
+						rw.emitCrossPkgMethodGo(pos, call)
+						return
+					}
+				}
+			} else {
 				rw.emitDynamicFuncGo(pos, call)
 				return
 			}
@@ -733,7 +772,7 @@ func (rw *bodyRewriter) emitOpaqueGo(pos src.XPos, call *ir.CallExpr) {
 		selCopy.SetType(sel.Type())
 		selCopy.SetTypecheck(1)
 		fnNode = selCopy
-	} else if _, isStatic := rwCall.Fun.(*ir.Name); !isStatic {
+	} else if !isStaticFuncName(rwCall.Fun) {
 		ftmp := newLocal(rw.rf, pos, fmt.Sprintf(".gf%d", rw.tmpSeq), rwCall.Fun.Type())
 		rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, ftmp)))
 		rw.rf.Body.Append(assignNode(pos, ftmp, rwCall.Fun))
@@ -851,7 +890,7 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 		selCopy.SetType(sel.Type())
 		selCopy.SetTypecheck(1)
 		fnNode = selCopy
-	} else if _, isStatic := rwCall.Fun.(*ir.Name); !isStatic {
+	} else if !isStaticFuncName(rwCall.Fun) {
 		ftmp := newLocal(rw.rf, pos, fmt.Sprintf(".df%d", rw.tmpSeq), rwCall.Fun.Type())
 		rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, ftmp)))
 		rw.rf.Body.Append(assignNode(pos, ftmp, rwCall.Fun))
@@ -904,6 +943,14 @@ func (rw *bodyRewriter) rewriteCalleeArgs(call *ir.CallExpr, callee *ir.Func) []
 			outer := cv.Outer
 			var arg ir.Node = rw.rewriteNode(outer)
 			if calleeInfo != nil && i < len(calleeInfo.CapByRef) && calleeInfo.CapByRef[i] {
+				if outer != nil {
+					c := outer.Canonical()
+					if rw.info.VarFields[c] != nil {
+						if _, isByRef := rw.byRefCaps[c]; !isByRef {
+							rw.info.closureKeepsFrame = true
+						}
+					}
+				}
 				arg = typecheck.NodAddrAt(call.Pos(), arg)
 			}
 			args = append(args, arg)
@@ -1292,8 +1339,49 @@ func (rw *bodyRewriter) mapStackLocal(orig *ir.Name) *ir.Name {
 		return mapped
 	}
 	nm := newLocal(rw.rf, orig.Pos(), orig.Sym().Name, orig.Type())
+	// Moved OADDR nodes keep pointing at this name. SSA must still
+	// materialize its storage, including for inlined named results.
+	nm.SetAddrtaken(orig.Addrtaken())
 	rw.stackLocs[orig] = nm
 	return nm
+}
+
+// frameBaseVar returns the root *ir.Name if taking the address of n (or slicing
+// n when n is an array) produces an interior pointer into that variable's own
+// storage (as opposed to dereferencing a pointer or slice header).
+func frameBaseVar(n ir.Node) *ir.Name {
+	for n != nil {
+		switch x := n.(type) {
+		case *ir.Name:
+			return x.Canonical()
+		case *ir.SelectorExpr:
+			if x.Op() == ir.ODOT {
+				n = x.X
+				continue
+			}
+			return nil
+		case *ir.IndexExpr:
+			if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() {
+				n = x.X
+				continue
+			}
+			return nil
+		case *ir.ParenExpr:
+			n = x.X
+			continue
+		default:
+			return nil
+		}
+	}
+	return nil
+}
+
+func (rw *bodyRewriter) markFrameInteriorAddr(x ir.Node) {
+	if base := frameBaseVar(x); base != nil && rw.info.VarFields[base] != nil {
+		if _, isByRef := rw.byRefCaps[base]; !isByRef && !rw.g.internalTemps[base] {
+			rw.info.closureKeepsFrame = true
+		}
+	}
 }
 
 func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
@@ -1307,6 +1395,7 @@ func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
 		}
 		// Clean up ODCL inside Init of statements for frame-resident locals.
 		if inits := x.Init(); len(inits) > 0 {
+			unwrapStmtInlCalls(&inits)
 			var kept ir.Nodes
 			for _, st := range inits {
 				if d, ok := st.(*ir.Decl); ok && rw.info.VarFields[d.X.Canonical()] != nil {
@@ -1331,6 +1420,18 @@ func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
 			if c.Class == ir.PAUTO && c.Curfn == rw.info.Orig {
 				return rw.mapStackLocal(c)
 			}
+			return v
+
+		case *ir.AddrExpr:
+			rw.markFrameInteriorAddr(v.X)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.SliceExpr:
+			if v.X != nil && v.X.Type() != nil && v.X.Type().IsArray() {
+				rw.markFrameInteriorAddr(v.X)
+			}
+			ir.EditChildrenWithHidden(v, edit)
 			return v
 
 		case *ir.CallExpr:
@@ -1371,12 +1472,87 @@ func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
 			}
 			return v
 
+		case *ir.BlockStmt:
+			unwrapStmtInlCalls(&v.List)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.IfStmt:
+			unwrapStmtInlCalls(&v.Body)
+			unwrapStmtInlCalls(&v.Else)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.ForStmt:
+			unwrapStmtInlCalls(&v.Body)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.RangeStmt:
+			unwrapStmtInlCalls(&v.Body)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.CaseClause:
+			unwrapStmtInlCalls(&v.Body)
+			if v.Var != nil {
+				origVar := v.Var.Canonical()
+				if fld := rw.info.VarFields[origVar]; fld != nil {
+					tmp := newLocal(rw.rf, v.Var.Pos(), origVar.Sym().Name, origVar.Type())
+					v.Var = tmp
+					for i, n := range v.List {
+						v.List[i] = edit(n)
+					}
+					for i, n := range v.Body {
+						v.Body[i] = edit(n)
+					}
+					v.Body.Prepend(assignNode(v.Pos(), fieldSel(v.Pos(), rw.fVar, fld), tmp))
+					return v
+				}
+			}
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.CommClause:
+			unwrapStmtInlCalls(&v.Body)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
+		case *ir.InlinedCallExpr:
+			unwrapStmtInlCalls(&v.Body)
+			ir.EditChildrenWithHidden(v, edit)
+			return v
+
 		default:
 			ir.EditChildrenWithHidden(x, edit)
 			return x
 		}
 	}
 	return edit(n)
+}
+
+// unwrapStmtInlCalls replaces statement-level OINLCALL nodes (whose return
+// values are discarded) with plain OBLOCK nodes holding their Init+Body.
+// Without this, rewriting frame-resident ReturnVars into ODOTPTR triggers
+// walk/order's "inlined call result has side effects" check.
+func unwrapStmtInlCalls(list *ir.Nodes) {
+	if list == nil {
+		return
+	}
+	s := *list
+	for i, st := range s {
+		if inl, ok := st.(*ir.InlinedCallExpr); ok {
+			var body ir.Nodes
+			if init := ir.TakeInit(inl); len(init) > 0 {
+				body.Append(init...)
+			}
+			body.Append(inl.Body...)
+			unwrapStmtInlCalls(&body)
+			blk := ir.NewBlockStmt(inl.Pos(), body)
+			blk.SetTypecheck(1)
+			s[i] = blk
+		}
+	}
 }
 
 func (rw *bodyRewriter) rebindNestedClosure(clo *ir.Func) {
@@ -1403,26 +1579,87 @@ func (rw *bodyRewriter) rebindNestedClosure(clo *ir.Func) {
 				}
 				continue
 			}
+			if c.Class == ir.PAUTO {
+				cv.Outer = rw.mapStackLocal(c)
+			}
 		}
 		newCaps = append(newCaps, cv)
 	}
-	if fCap == nil {
-		clo.ClosureParent = rw.rf
-		return
-	}
 	clo.ClosureParent = rw.rf
 	clo.ClosureVars = newCaps
+	if fCap == nil {
+		return
+	}
+	rw.info.closureKeepsFrame = true
+	rw.plan.rebindClosureBody(clo, fCap, remap, byRefRemap)
+}
+
+// rebindClosureBody rewrites references to rebound captures inside clo and
+// recursively propagates the rebinding into any nested child closures whose
+// ClosureVars captured clo's removed variables (e.g. multi-level closures
+// produced by inlining sync.OnceFunc).
+func (p *Plan) rebindClosureBody(clo *ir.Func, fCap *ir.Name, remap, byRefRemap map[*ir.Name]*types.Field) {
+	rebindChild := func(child *ir.Func) {
+		if child == nil || child.ClosureParent != clo {
+			return
+		}
+		var childCaps []*ir.Name
+		var childFCap *ir.Name
+		childRemap := make(map[*ir.Name]*types.Field)
+		childByRef := make(map[*ir.Name]*types.Field)
+		for _, cv := range child.ClosureVars {
+			if cv.Outer != nil && cv.Outer.Curfn == clo {
+				oc := cv.Outer.Canonical()
+				if fld, ok := byRefRemap[oc]; ok {
+					if childFCap == nil {
+						childFCap = ir.NewClosureVar(child.Pos(), child, fCap)
+						childCaps = append(childCaps, childFCap)
+					}
+					childByRef[cv.Canonical()] = fld
+					continue
+				}
+				if fld, ok := remap[oc]; ok {
+					if childFCap == nil {
+						childFCap = ir.NewClosureVar(child.Pos(), child, fCap)
+						childCaps = append(childCaps, childFCap)
+					}
+					childRemap[cv.Canonical()] = fld
+					continue
+				}
+			}
+			childCaps = append(childCaps, cv)
+		}
+		if childFCap == nil {
+			return
+		}
+		child.ClosureVars = childCaps
+		p.rebindClosureBody(child, childFCap, childRemap, childByRef)
+	}
+
 	ir.WithFunc(clo, func() {
 		var edit func(ir.Node) ir.Node
 		edit = func(n ir.Node) ir.Node {
-			if nm, ok := n.(*ir.Name); ok {
-				c := nm.Canonical()
+			if n == nil {
+				return nil
+			}
+			switch v := n.(type) {
+			case *ir.Name:
+				c := v.Canonical()
 				if fld, ok := byRefRemap[c]; ok {
-					return typecheck.Expr(ir.NewStarExpr(nm.Pos(), fieldSel(nm.Pos(), fCap, fld)))
+					return typecheck.Expr(ir.NewStarExpr(v.Pos(), fieldSel(v.Pos(), fCap, fld)))
 				}
 				if fld, ok := remap[c]; ok {
-					return fieldSel(nm.Pos(), fCap, fld)
+					return fieldSel(v.Pos(), fCap, fld)
 				}
+				return v
+			case *ir.ClosureExpr:
+				if v.Func != nil && p.Lowered[v.Func] != nil {
+					child := v.Func
+					p.postRebinds = append(p.postRebinds, func() { rebindChild(child) })
+				} else {
+					rebindChild(v.Func)
+				}
+				return v
 			}
 			ir.EditChildrenWithHidden(n, edit)
 			return n
@@ -1583,7 +1820,9 @@ func (rw *bodyRewriter) emitDynAwaitTerm(t *blockTerm, bbLabels []*types.Sym) {
 	resPtr := newLocal(rw.rf, pos, fmt.Sprintf(".dwc%d", seq), types.Types[types.TUNSAFEPTR])
 
 	var inlineFun ir.Node
+	var inlineRecv ir.Node
 	var rawArg ir.Node
+	adpType := buildDynamicAdapterType(pos, call.Fun.Type())
 	switch call.Op() {
 	case ir.OCALLINTER:
 		sel := call.Fun.(*ir.SelectorExpr)
@@ -1633,24 +1872,42 @@ func (rw *bodyRewriter) emitDynAwaitTerm(t *blockTerm, bbLabels []*types.Sym) {
 		inlineFun = msel
 
 	case ir.OCALLFUNC:
-		var fnNode ir.Node
-		if t.dynFun != nil {
-			fnExpr := rw.rewriteNode(t.dynFun)
-			fnVar := newLocal(rw.rf, pos, fmt.Sprintf(".dwv%d", seq), fnExpr.Type())
-			rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, fnVar)))
-			rw.rf.Body.Append(assignNode(pos, fnVar, fnExpr))
-			fnNode = fnVar
+		if isCrossPkgMethExprCall(call) {
+			sig := call.Fun.Type()
+			recvExpr := rw.rewriteNode(t.dynRecv)
+			recvVar := newLocal(rw.rf, pos, fmt.Sprintf(".dwm%d", seq), sig.Params()[0].Type)
+			rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, recvVar)))
+			rw.rf.Body.Append(assignNode(pos, recvVar, recvExpr))
+			fnAny := typecheck.AssignConv(call.Fun, types.Types[types.TINTER], "coroLookupAwaitFunction")
+			lk := typecheck.Call(pos, typecheck.LookupRuntime("coroLookupAwaitFunction"), []ir.Node{fnAny, ir.NewBool(pos, true)}, false)
+			rw.rf.Body.Append(typecheck.Stmt(ir.NewAssignListStmt(pos, ir.OAS2, []ir.Node{facPtr, rawPtr, resPtr}, []ir.Node{lk})))
+			if recvVar.Type().IsPtr() {
+				rawArg = typecheck.ConvNop(recvVar, types.Types[types.TUNSAFEPTR])
+			} else {
+				rawArg = typecheck.ConvNop(typecheck.NodAddrAt(pos, recvVar), types.Types[types.TUNSAFEPTR])
+			}
+			inlineFun = call.Fun
+			inlineRecv = recvVar
+			adpType = buildDynamicMethExprAdapterType(pos, sig)
 		} else {
-			fnNode = call.Fun
+			var fnNode ir.Node
+			if t.dynFun != nil {
+				fnExpr := rw.rewriteNode(t.dynFun)
+				fnVar := newLocal(rw.rf, pos, fmt.Sprintf(".dwv%d", seq), fnExpr.Type())
+				rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, fnVar)))
+				rw.rf.Body.Append(assignNode(pos, fnVar, fnExpr))
+				fnNode = fnVar
+			} else {
+				fnNode = call.Fun
+			}
+			fnAny := typecheck.AssignConv(fnNode, types.Types[types.TINTER], "coroLookupAwaitFunction")
+			lk := typecheck.Call(pos, typecheck.LookupRuntime("coroLookupAwaitFunction"), []ir.Node{fnAny, ir.NewBool(pos, false)}, false)
+			rw.rf.Body.Append(typecheck.Stmt(ir.NewAssignListStmt(pos, ir.OAS2, []ir.Node{facPtr, rawPtr, resPtr}, []ir.Node{lk})))
+			rawArg = rawPtr
+			inlineFun = fnNode
 		}
-		fnAny := typecheck.AssignConv(fnNode, types.Types[types.TINTER], "coroLookupAwaitFunction")
-		lk := typecheck.Call(pos, typecheck.LookupRuntime("coroLookupAwaitFunction"), []ir.Node{fnAny, ir.NewBool(pos, false)}, false)
-		rw.rf.Body.Append(typecheck.Stmt(ir.NewAssignListStmt(pos, ir.OAS2, []ir.Node{facPtr, rawPtr, resPtr}, []ir.Node{lk})))
-		rawArg = rawPtr
-		inlineFun = fnNode
 	}
 
-	adpType := buildDynamicAdapterType(pos, call.Fun.Type())
 	var thenBody ir.Nodes
 	facFnVar := rw.emitCastFuncPtr(pos, &thenBody, adpType, facPtr)
 	adpArgs := make([]ir.Node, 0, 1+len(argVars))
@@ -1670,9 +1927,15 @@ func (rw *bodyRewriter) emitDynAwaitTerm(t *blockTerm, bbLabels []*types.Sym) {
 	var elseBody ir.Nodes
 	elseBody.Append(assignNode(pos, fieldSel(pos, rw.fVar, rw.g.awaitChildField), ir.NewNilExpr(pos, types.Types[types.TUNSAFEPTR])))
 	elseBody.Append(assignNode(pos, fieldSel(pos, rw.fVar, rw.g.resCopyField), ir.NewNilExpr(pos, types.Types[types.TUNSAFEPTR])))
-	inlineArgs := make([]ir.Node, len(argVars))
-	for i, av := range argVars {
-		inlineArgs[i] = av
+	var inlineArgs []ir.Node
+	if inlineRecv != nil {
+		inlineArgs = make([]ir.Node, 0, 1+len(argVars))
+		inlineArgs = append(inlineArgs, inlineRecv)
+	} else {
+		inlineArgs = make([]ir.Node, 0, len(argVars))
+	}
+	for _, av := range argVars {
+		inlineArgs = append(inlineArgs, av)
 	}
 	icall := typecheck.Call(pos, inlineFun, inlineArgs, false)
 	hasAnyRes := false

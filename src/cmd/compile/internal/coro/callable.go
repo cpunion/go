@@ -329,20 +329,32 @@ func (rw *bodyRewriter) emitDynamicFuncGo(pos src.XPos, call *ir.CallExpr) {
 	rw.rf.Body.Append(typecheck.Stmt(ir.NewIfStmt(pos, cond, thenBody, elseBody)))
 }
 
-// emitCrossPkgMethodGo lowers `go x.Method(args...)` targeting an external
-// package using runtime.coroLookupAwaitFunction(T.Method, true) -> coroSpawnFrame,
-// falling back to an ordinary `go` thunk if not lowered.
+// emitCrossPkgMethodGo lowers `go x.Method(args...)` (either OCALLMETH/ODOTMETH
+// or FixMethodCall's OCALLFUNC/OMETHEXPR) targeting an external package using
+// runtime.coroLookupAwaitFunction(T.Method, true) -> coroSpawnFrame, falling
+// back to an ordinary `go` thunk if not lowered.
 func (rw *bodyRewriter) emitCrossPkgMethodGo(pos src.XPos, call *ir.CallExpr) {
 	sel := call.Fun.(*ir.SelectorExpr)
-	recvExpr := rw.rewriteNode(sel.X)
-	wantT := recvExpr.Type()
-	if sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil {
-		wantT = sel.Selection.Type.Recv().Type
-		if wantT.IsPtr() && !recvExpr.Type().IsPtr() {
-			recvExpr = typecheck.NodAddrAt(pos, recvExpr)
-		} else if !wantT.IsPtr() && recvExpr.Type().IsPtr() {
-			recvExpr = typecheck.Expr(ir.NewStarExpr(pos, recvExpr))
+	isMethExpr := call.Op() == ir.OCALLFUNC && sel.Op() == ir.OMETHEXPR
+	var recvExpr ir.Node
+	var wantT *types.Type
+	var rawArgs []ir.Node
+	if isMethExpr {
+		recvExpr = rw.rewriteNode(call.Args[0])
+		wantT = call.Fun.Type().Params()[0].Type
+		rawArgs = call.Args[1:]
+	} else {
+		recvExpr = rw.rewriteNode(sel.X)
+		wantT = recvExpr.Type()
+		if sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil {
+			wantT = sel.Selection.Type.Recv().Type
+			if wantT.IsPtr() && !recvExpr.Type().IsPtr() {
+				recvExpr = typecheck.NodAddrAt(pos, recvExpr)
+			} else if !wantT.IsPtr() && recvExpr.Type().IsPtr() {
+				recvExpr = typecheck.Expr(ir.NewStarExpr(pos, recvExpr))
+			}
 		}
+		rawArgs = call.Args
 	}
 	seq := rw.tmpSeq
 	rw.tmpSeq++
@@ -351,8 +363,8 @@ func (rw *bodyRewriter) emitCrossPkgMethodGo(pos src.XPos, call *ir.CallExpr) {
 	rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, recvVar)))
 	rw.rf.Body.Append(assignNode(pos, recvVar, recvExpr))
 
-	argVars := make([]*ir.Name, len(call.Args))
-	for i, a := range call.Args {
+	argVars := make([]*ir.Name, len(rawArgs))
+	for i, a := range rawArgs {
 		ra := rw.rewriteNode(a)
 		av := newLocal(rw.rf, pos, fmt.Sprintf(".cma%d_%d", seq, i), ra.Type())
 		rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, av)))
@@ -360,7 +372,12 @@ func (rw *bodyRewriter) emitCrossPkgMethodGo(pos src.XPos, call *ir.CallExpr) {
 		argVars[i] = av
 	}
 
-	mexpr := typecheck.NewMethodExpr(pos, wantT, sel.Sel)
+	var mexpr ir.Node
+	if isMethExpr {
+		mexpr = call.Fun
+	} else {
+		mexpr = typecheck.NewMethodExpr(pos, wantT, sel.Sel)
+	}
 	fnAny := typecheck.AssignConv(mexpr, types.Types[types.TINTER], "coroLookupAwaitFunction")
 	facPtr := newLocal(rw.rf, pos, fmt.Sprintf(".cmf%d", seq), types.Types[types.TUNSAFEPTR])
 	cloPtr := newLocal(rw.rf, pos, fmt.Sprintf(".cmc%d", seq), types.Types[types.TUNSAFEPTR])
@@ -368,7 +385,12 @@ func (rw *bodyRewriter) emitCrossPkgMethodGo(pos src.XPos, call *ir.CallExpr) {
 	lkCall := typecheck.Call(pos, typecheck.LookupRuntime("coroLookupAwaitFunction"), []ir.Node{fnAny, ir.NewBool(pos, true)}, false)
 	rw.rf.Body.Append(typecheck.Stmt(ir.NewAssignListStmt(pos, ir.OAS2, []ir.Node{facPtr, cloPtr, resPtr}, []ir.Node{lkCall})))
 
-	adpType := buildDynamicAdapterType(pos, call.Fun.Type())
+	var adpType *types.Type
+	if isMethExpr {
+		adpType = buildDynamicMethExprAdapterType(pos, call.Fun.Type())
+	} else {
+		adpType = buildDynamicAdapterType(pos, call.Fun.Type())
+	}
 	var thenBody ir.Nodes
 	facFnVar := rw.emitCastFuncPtr(pos, &thenBody, adpType, facPtr)
 	var rawRecv ir.Node
@@ -390,6 +412,16 @@ func (rw *bodyRewriter) emitCrossPkgMethodGo(pos src.XPos, call *ir.CallExpr) {
 
 	thunk := rw.makeZeroArgThunk(pos, func(clo *ir.Func) {
 		cr := ir.NewClosureVar(pos, clo, recvVar)
+		if isMethExpr {
+			cArgs := make([]ir.Node, 0, 1+len(argVars))
+			cArgs = append(cArgs, cr)
+			for _, av := range argVars {
+				cArgs = append(cArgs, ir.NewClosureVar(pos, clo, av))
+			}
+			ce := typecheck.Call(pos, call.Fun, cArgs, false)
+			clo.Body.Append(typecheck.Stmt(ce))
+			return
+		}
 		csel := ir.NewSelectorExpr(pos, ir.ODOTMETH, cr, sel.Sel)
 		csel.Selection = sel.Selection
 		csel.SetType(sel.Type())
@@ -423,6 +455,22 @@ func (rw *bodyRewriter) emitCastFuncPtr(pos src.XPos, dst *ir.Nodes, fnType *typ
 func buildDynamicAdapterType(pos src.XPos, callSig *types.Type) *types.Type {
 	params := []*types.Field{types.NewField(pos, nil, types.Types[types.TUNSAFEPTR])}
 	for _, p := range callSig.Params() {
+		params = append(params, types.NewField(pos, nil, p.Type))
+	}
+	resumeSig := types.NewSignature(nil,
+		[]*types.Field{types.NewField(pos, nil, types.Types[types.TUNSAFEPTR])},
+		[]*types.Field{types.NewField(pos, nil, types.Types[types.TUINT8])},
+	)
+	results := []*types.Field{
+		types.NewField(pos, nil, types.Types[types.TUNSAFEPTR]),
+		types.NewField(pos, nil, resumeSig),
+	}
+	return types.NewSignature(nil, params, results)
+}
+
+func buildDynamicMethExprAdapterType(pos src.XPos, callSig *types.Type) *types.Type {
+	params := []*types.Field{types.NewField(pos, nil, types.Types[types.TUNSAFEPTR])}
+	for _, p := range callSig.Params()[1:] {
 		params = append(params, types.NewField(pos, nil, p.Type))
 	}
 	resumeSig := types.NewSignature(nil,

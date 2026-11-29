@@ -464,6 +464,12 @@ func gopark(unlockf func(*g, unsafe.Pointer) bool, lock unsafe.Pointer, reason w
 	if status != _Grunning && status != _Gscanrunning {
 		throw("gopark: bad g status")
 	}
+	coroSuspended := false
+	if gp.coroDriving == 1 && coroShouldSuspendDriver(reason) {
+		gp.coroDriving = 2
+		coroDriverSuspend()
+		coroSuspended = true
+	}
 	mp.waitlock = lock
 	mp.waitunlockf = unlockf
 	gp.waitreason = reason
@@ -472,6 +478,10 @@ func gopark(unlockf func(*g, unsafe.Pointer) bool, lock unsafe.Pointer, reason w
 	releasem(mp)
 	// can't do anything that might move the G between Ms here.
 	mcall(park_m)
+	if coroSuspended {
+		coroDriverResume()
+		gp.coroDriving = 1
+	}
 }
 
 // Puts the current goroutine into a waiting state and unlocks the lock.
@@ -4279,6 +4289,8 @@ func park_m(gp *g) {
 	if bubble != nil {
 		bubble.incActive()
 	}
+	// Record before casgstatus/waitunlockf since gp may be readied immediately once waitunlockf runs.
+	coroSuspended := gp.coroDriving == 2
 
 	if trace.ok() {
 		// Trace the event before the transition. It may take a
@@ -4315,6 +4327,10 @@ func park_m(gp *g) {
 
 	if bubble != nil {
 		bubble.decActive()
+	}
+
+	if coroSuspended {
+		coroDriverOnPark()
 	}
 
 	schedule()

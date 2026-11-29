@@ -5,12 +5,14 @@
 package coro_test
 
 import (
+	"context"
 	"internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const e2eProgram = `package main
@@ -21,9 +23,78 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// Regression for a discarded outer call whose argument suspends.
+//go:noinline
+func addValue(dst *int, v int) int {
+	*dst += v
+	return *dst
+}
+
+func testDiscardedCall() {
+	ch := make(chan int, 1)
+	ch <- 7
+	total := 2
+	_ = addValue(&total, <-ch)
+	if total != 9 {
+		panic("discarded call lost its side effect")
+	}
+}
+
+type directReceiver struct{ value *int }
+
+func (r directReceiver) SendValue(out chan<- int) {
+	runtime.Gosched()
+	out <- *r.value
+}
+
+//go:noinline
+func sendViaInterface(r interface{ SendValue(chan<- int) }, out chan<- int) {
+	r.SendValue(out)
+	go r.SendValue(out)
+}
+
+func testDirectReceiver() {
+	v := 37
+	r := directReceiver{&v}
+	out := make(chan int, 4)
+	sendViaInterface(r, out)
+	sendViaInterface(&r, out)
+	for i := 0; i < 4; i++ {
+		if <-out != v {
+			panic("incorrect interface receiver")
+		}
+	}
+}
+
+func testInlinedAtomicLoad() {
+	var slot atomic.Value
+	slot.Store(42)
+	runtime.Gosched()
+	if got := slot.Load(); got != 42 {
+		panic(fmt.Sprintf("atomic.Value.Load() = %v, want 42", got))
+	}
+}
+
+func makeReader(value int) func() int {
+	runtime.Gosched()
+	return func() int {
+		runtime.Gosched()
+		return value
+	}
+}
+
+func testClosureAfterReturn() {
+	first, second := makeReader(11), makeReader(22)
+	runtime.GC()
+	if first() != 11 || second() != 22 {
+		panic("closure captured a recycled frame")
+	}
+}
 
 // 1. Channels, close, comma-ok, range over chan
 func testChannels() {
@@ -527,9 +598,120 @@ func testDeferPanicRecoverGoexit() {
 	}
 }
 
+// Regression for escaping interior addresses (&local, arr[:]) and by-ref go captures
+// across suspension points: recycled frames must never clobber escaped pointers.
+//go:noinline
+func returnEscapingPtr(v int) *int {
+	x := v
+	runtime.Gosched()
+	return &x
+}
+
+//go:noinline
+func returnEscapingArrSlice(v byte) []byte {
+	var arr [16]byte
+	arr[0] = v
+	runtime.Gosched()
+	arr[15] = v ^ 0x5a
+	return arr[:]
+}
+
+//go:noinline
+func spawnByRefAfterReturn(v int, gate chan struct{}, out chan int) {
+	x := v
+	runtime.Gosched()
+	go func() {
+		<-gate
+		out <- x
+	}()
+}
+
+func testEscapingFrameAddrs() {
+	ptrs := make([]*int, 64)
+	slices := make([][]byte, 64)
+	for i := range ptrs {
+		ptrs[i] = returnEscapingPtr(1000 + i)
+		slices[i] = returnEscapingArrSlice(byte(i + 1))
+	}
+	for i, p := range ptrs {
+		if *p != 1000+i {
+			panic(fmt.Sprintf("returnEscapingPtr[%d]=%d want %d", i, *p, 1000+i))
+		}
+		b := slices[i]
+		if b[0] != byte(i+1) || b[15] != byte(i+1)^0x5a {
+			panic(fmt.Sprintf("returnEscapingArrSlice[%d]=%x,%x", i, b[0], b[15]))
+		}
+	}
+
+	gate := make(chan struct{})
+	out := make(chan int, 32)
+	for i := 0; i < 32; i++ {
+		spawnByRefAfterReturn(2000+i, gate, out)
+	}
+	close(gate)
+	sum := 0
+	for i := 0; i < 32; i++ {
+		sum += <-out
+	}
+	want := 32*2000 + 31*32/2
+	if sum != want {
+		panic(fmt.Sprintf("spawnByRefAfterReturn sum=%d want %d", sum, want))
+	}
+}
+
+// Unlowered helper (sync.Once.Do disqualifies lowering) that blocks in ordinary gopark.
+//go:noinline
+func ordinaryBlockOnChan(gate <-chan struct{}) {
+	var once sync.Once
+	once.Do(func() {
+		<-gate
+	})
+}
+
+// Regression for ordinary gopark driver handoff and >128 slot-pooled idleDrivers overflow.
+func testOrdinaryBlockingHandoff() {
+	const blockers = 144 // exceeds coroMaxWorkers (128)
+	gate := make(chan struct{})
+	doneBlock := make(chan struct{}, blockers)
+	for i := 0; i < blockers; i++ {
+		go func() {
+			runtime.Gosched()
+			ordinaryBlockOnChan(gate)
+			doneBlock <- struct{}{}
+		}()
+	}
+	// Spawn independent coroutine work that must complete while all 144 blockers are parked.
+	const workers = 16
+	res := make(chan int, workers)
+	for i := 0; i < workers; i++ {
+		id := i
+		go func() {
+			runtime.Gosched()
+			res <- id + 1
+		}()
+	}
+	got := 0
+	for i := 0; i < workers; i++ {
+		got += <-res
+	}
+	if got != workers*(workers+1)/2 {
+		panic(fmt.Sprintf("ordinaryBlockingHandoff got=%d", got))
+	}
+	close(gate)
+	for i := 0; i < blockers; i++ {
+		<-doneBlock
+	}
+}
+
 func main() {
 	for _, p := range []int{1, 2, 4} {
 		runtime.GOMAXPROCS(p)
+		testDiscardedCall()
+		testDirectReceiver()
+		testClosureAfterReturn()
+		testInlinedAtomicLoad()
+		testEscapingFrameAddrs()
+		testOrdinaryBlockingHandoff()
 		testChannels()
 		testSelect()
 		testDynamicDispatch()
@@ -617,4 +799,204 @@ func TestCoroV2EndToEnd(t *testing.T) {
 	runMode("coro_staticlockranking", "coro,staticlockranking", []string{"-gcflags=-d=coro=4"})
 	runMode("coro_race", "coro", []string{"-race", "-gcflags=-d=coro=4"})
 	runMode("nocoro", "nocoro", nil)
+}
+
+func TestCoroV2HTTPKeepAliveGzipAndCrossPkgMethod(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	goBin := testenv.GoToolPath(t)
+
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module corotest\n\ngo 1.24\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	subSrc := `package sub
+
+import (
+	"runtime"
+	"strings"
+)
+
+type Worker struct {
+	Bias int
+}
+
+//go:noinline
+func (w *Worker) Ping(ch chan int) (int, bool) {
+	v := <-ch
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	coroRunFrameCount := 0
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "runtime.coroRunFrame") {
+			coroRunFrameCount++
+		}
+		if !more {
+			break
+		}
+	}
+	// When called via cross-package OMETHEXPR termDynAwait from a lowered caller,
+	// there must be at most 1 outer coroRunFrame (0 nested coroRunFrame).
+	return v + w.Bias, coroRunFrameCount <= 1
+}
+`
+	if err := os.WriteFile(filepath.Join(subDir, "sub.go"), []byte(subSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"corotest/sub"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+)
+
+func testCrossPkgMethod() {
+	w := &sub.Worker{Bias: 7}
+	ch := make(chan int, 1)
+	ch <- 35
+	got, stackless := w.Ping(ch)
+	if got != 42 {
+		panic(fmt.Sprintf("Ping got=%d want 42", got))
+	}
+	if os.Getenv("CHECK_STACKLESS") == "1" && !stackless {
+		panic("cross-package concrete method call nested coroRunFrame instead of termDynAwait")
+	}
+}
+
+func testGzipRoundTrip() {
+	for i := 0; i < 8; i++ {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		msg := fmt.Sprintf("coro gzip payload %d", i)
+		if _, err := zw.Write([]byte(msg)); err != nil {
+			panic(err)
+		}
+		if err := zw.Close(); err != nil {
+			panic(err)
+		}
+		zr, err := gzip.NewReader(&buf)
+		if err != nil {
+			panic(err)
+		}
+		out, err := io.ReadAll(zr)
+		zr.Close()
+		if err != nil || string(out) != msg {
+			panic(fmt.Sprintf("gzip mismatch: got=%q err=%v", out, err))
+		}
+	}
+}
+
+func testHTTPKeepAlive() {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "hello")
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	// Sequential keep-alive reuse on the same connection.
+	for i := 0; i < 4; i++ {
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			panic(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || string(body) != "hello" {
+			panic(fmt.Sprintf("seq %d: status=%d body=%q err=%v", i, resp.StatusCode, body, err))
+		}
+	}
+	// Concurrent keep-alive fan-out.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				resp, err := client.Get(srv.URL)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || resp.StatusCode != 200 || string(body) != "hello" {
+					errCh <- fmt.Errorf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		panic(err)
+	}
+	client.CloseIdleConnections()
+}
+
+func main() {
+	testCrossPkgMethod()
+	testGzipRoundTrip()
+	testHTTPKeepAlive()
+	fmt.Printf("HTTP_GZIP_OK P=%d\n", runtime.GOMAXPROCS(0))
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		gcflags        string
+		checkStackless bool
+	}{
+		{name: "net_http_only", gcflags: "net/http=-d=coro=4", checkStackless: false},
+		{name: "all_default_inline", gcflags: "all=-d=coro=4", checkStackless: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+tc.name)
+			build := exec.Command(goBin, "build", "-gcflags="+tc.gcflags, "-o", bin, ".")
+			build.Dir = dir
+			build.Env = append(os.Environ(), "GOEXPERIMENT=coro")
+			if out, err := build.CombinedOutput(); err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			for _, p := range []string{"1", "2", "4"} {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				run := exec.CommandContext(ctx, bin)
+				env := append(os.Environ(), "GOMAXPROCS="+p)
+				if tc.checkStackless {
+					env = append(env, "CHECK_STACKLESS=1")
+				}
+				run.Env = env
+				out, err := run.CombinedOutput()
+				cancel()
+				if err != nil {
+					t.Fatalf("P=%s failed: %v\n%s", p, err, out)
+				}
+				want := "HTTP_GZIP_OK P=" + p
+				if strings.TrimSpace(string(out)) != want {
+					t.Fatalf("P=%s output=%q want %q", p, out, want)
+				}
+			}
+		})
+	}
 }

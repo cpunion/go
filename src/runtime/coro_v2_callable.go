@@ -227,16 +227,8 @@ func coroLookupAwaitFunction(fn any, wantMethod bool) (factory, closure, resCopi
 // coroLookupInterface resolves a dynamic interface method call (itab.Fun[methodIdx])
 // to its coroutine factory funcval and concrete receiver data pointer (lock-free).
 func coroLookupInterface(itab, data unsafe.Pointer, methodIdx uintptr) (factory unsafe.Pointer, receiver unsafe.Pointer) {
-	if itab == nil {
-		return nil, nil
-	}
-	tab := (*abi.ITab)(itab)
-	fnPC := *(*uintptr)(add(unsafe.Pointer(&tab.Fun[0]), methodIdx*unsafe.Sizeof(uintptr(0))))
-	fac := coroLookupPC(fnPC, true)
-	if fac == nil {
-		return nil, nil
-	}
-	return fac, data
+	factory, receiver, _ = coroLookupAwaitInterface(itab, data, methodIdx)
+	return factory, receiver
 }
 
 // coroLookupAwaitInterface resolves an interface method call to its coroutine
@@ -250,6 +242,13 @@ func coroLookupAwaitInterface(itab, data unsafe.Pointer, methodIdx uintptr) (fac
 	fac, res := coroLookupPCEntry(fnPC, true)
 	if fac == nil {
 		return nil, nil, nil
+	}
+	// Value-receiver adapters take *T. For a direct-interface value such
+	// as struct{ c *Conn }, data is the value itself, not its address.
+	if tab.Type.IsDirectIface() && tab.Type.Kind() != abi.Pointer {
+		box := new(unsafe.Pointer)
+		*box = data
+		return fac, unsafe.Pointer(box), res
 	}
 	return fac, data, res
 }
