@@ -429,11 +429,21 @@ func recordStmtUseDef(bi int, n ir.Node, markRead, markWrite, markDecl func(int,
 		markWrite(bi, as.X)
 	case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
 		al := n.(*ir.AssignListStmt)
+		// Phase 1: LHS index/indirection operands and RHS expressions are read
+		// before any plain LHS variable is written.
+		for _, l := range al.Lhs {
+			if l != nil && l.Op() != ir.ONAME {
+				markRead(bi, l)
+			}
+		}
 		for _, r := range al.Rhs {
 			markRead(bi, r)
 		}
+		// Phase 2: plain LHS variables are written.
 		for _, l := range al.Lhs {
-			markWrite(bi, l)
+			if l != nil && l.Op() == ir.ONAME {
+				markWrite(bi, l)
+			}
 		}
 	case ir.OBLOCK:
 		for _, s := range n.(*ir.BlockStmt).List {

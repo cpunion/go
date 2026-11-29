@@ -65,11 +65,12 @@ const (
 
 // Plan summarizes coroutine analysis results for a package.
 type Plan struct {
-	Pkg        *ir.Package
-	Funcs      []*ir.Func
-	Lowered    map[*ir.Func]*FuncInfo
-	SkipReason map[*ir.Func]string
-	HasSuspend map[*ir.Func]bool
+	Pkg         *ir.Package
+	Funcs       []*ir.Func
+	Lowered     map[*ir.Func]*FuncInfo
+	SkipReason  map[*ir.Func]string
+	HasSuspend  map[*ir.Func]bool
+	postRebinds []func()
 }
 
 // FuncInfo holds lowering metadata for one lowered function.
@@ -83,7 +84,8 @@ type FuncInfo struct {
 	ResCopyFn  *ir.Func // result copier + frame release for cross-pkg/dynamic await
 
 	// Capture metadata for closures (indexed matching Orig.ClosureVars).
-	CapByRef []bool
+	CapByRef          []bool
+	closureKeepsFrame bool // a closure value retains a pointer to this frame
 
 	// Frame field indices (populated by frame.go).
 	StateField  *types.Field
@@ -212,6 +214,13 @@ func analyze(pkg *ir.Package) *Plan {
 				return
 			}
 			switch n.Op() {
+			case ir.OTAILCALL:
+				// The ordinary tail ABI cannot directly return a resume action.
+				// Only translate calls with an explicit suspension protocol here.
+				call := n.(*ir.TailCallStmt).Call
+				if matchStdlibAccept(call) == acceptNone && matchIfaceIO(call) == ioNone && matchStdlibIO(call) == ioNone {
+					p.SkipReason[fn] = "tail call"
+				}
 			case ir.OSEND, ir.ORECV, ir.OAS2RECV, ir.OSELECT, ir.OGO:
 				p.HasSuspend[fn] = true
 			case ir.ORANGE:
@@ -339,20 +348,40 @@ func basicIneligibleReason(fn *ir.Func) string {
 	}
 	if fn.Type() != nil && fn.Type().HasShape() {
 		// Generic shape functions lower cleanly with DUPOK frame/factory/resume
-		// symbols, except for range-over-shape-map which requires a dictionary
-		// runtime map type instead of reflectdata.TypePtrAt.
-		hasShapeMapRange := false
-		ir.VisitList(fn.Body, func(n ir.Node) {
-			if hasShapeMapRange {
-				return
-			}
-			if rn, ok := n.(*ir.RangeStmt); ok && rn.X != nil && rn.X.Type() != nil &&
-				rn.X.Type().IsMap() && rn.X.Type().HasShape() {
-				hasShapeMapRange = true
-			}
-		})
-		if hasShapeMapRange {
-			return "generic shape map range"
+		// symbols unless they rely on a dictionary parameter (`.dict`) or
+		// shape-map iteration, which require dictionary-aware escape/SSA state.
+		hasUnsupportedShape := false
+		var checkBody func(ir.Nodes)
+		checkBody = func(stmts ir.Nodes) {
+			ir.VisitList(stmts, func(n ir.Node) {
+				if hasUnsupportedShape {
+					return
+				}
+				switch x := n.(type) {
+				case *ir.RangeStmt:
+					if x.X != nil && x.X.Type() != nil && x.X.Type().IsMap() && x.X.Type().HasShape() {
+						hasUnsupportedShape = true
+					}
+				case *ir.Name:
+					if x.Sym() != nil && x.Sym().Name == ".dict" {
+						hasUnsupportedShape = true
+					}
+				case *ir.ClosureExpr:
+					if x.Func != nil {
+						for _, cv := range x.Func.ClosureVars {
+							if cv.Sym() != nil && cv.Sym().Name == ".dict" {
+								hasUnsupportedShape = true
+								return
+							}
+						}
+						checkBody(x.Func.Body)
+					}
+				}
+			})
+		}
+		checkBody(fn.Body)
+		if hasUnsupportedShape {
+			return "generic shape"
 		}
 	}
 	return ""
@@ -650,6 +679,36 @@ func isEligibleExternalPkg(pkgPath string) bool {
 	return true
 }
 
+// isCrossPkgMethExprCall reports whether call is a fixed method call
+// `T.M(recv, args...)` (OCALLFUNC with OMETHEXPR, produced by FixMethodCall)
+// targeting a concrete type in an eligible external package.
+func isCrossPkgMethExprCall(call *ir.CallExpr) bool {
+	if call == nil || call.Op() != ir.OCALLFUNC || call.GoDefer || call.IsDDD || len(call.Args) < 1 {
+		return false
+	}
+	sel, ok := call.Fun.(*ir.SelectorExpr)
+	if !ok || sel.Op() != ir.OMETHEXPR || sel.Sel == nil {
+		return false
+	}
+	sig := call.Fun.Type()
+	if sig == nil || sig.Kind() != types.TFUNC || sig.IsVariadic() || sig.HasShape() || len(call.Args) != len(sig.Params()) {
+		return false
+	}
+	recvT := sig.Params()[0].Type
+	if recvT == nil {
+		return false
+	}
+	baseT := recvT
+	if baseT.IsPtr() {
+		baseT = baseT.Elem()
+	}
+	if baseT == nil || baseT.IsInterface() || baseT.HasShape() ||
+		baseT.Sym() == nil || baseT.Sym().Pkg == nil || baseT.Sym().Pkg == types.LocalPkg {
+		return false
+	}
+	return isEligibleExternalPkg(baseT.Sym().Pkg.Path)
+}
+
 // isEligibleDynAwaitCall reports whether a synchronous call inside a lowered
 // function may dynamically resolve to a lowered coroutine in runtime.coroCallables.
 func isEligibleDynAwaitCall(call *ir.CallExpr) bool {
@@ -675,6 +734,10 @@ func isEligibleDynAwaitCall(call *ir.CallExpr) bool {
 		}
 		switch fn := call.Fun.(type) {
 		case *ir.Name:
+			if fn.Class != ir.PFUNC {
+				// Local, parameter, closure, or global function variable.
+				return true
+			}
 			if fn.Sym() == nil || fn.Sym().Pkg == nil || fn.Sym().Pkg == types.LocalPkg {
 				return false
 			}
@@ -683,7 +746,7 @@ func isEligibleDynAwaitCall(call *ir.CallExpr) bool {
 			return false
 		default:
 			if sel, ok := call.Fun.(*ir.SelectorExpr); ok && sel.Op() == ir.OMETHEXPR {
-				return false
+				return isCrossPkgMethExprCall(call)
 			}
 			// Dynamic function variable/expression.
 			return true
@@ -722,6 +785,12 @@ func disqualifyingCallReason(call *ir.CallExpr) string {
 		case "cgocall", "asmcgocall":
 			return "calls cgo"
 		case "LockOSThread", "UnlockOSThread", "ReadMemStats", "SetFinalizer":
+			return "calls runtime host op"
+		}
+	case "os/signal":
+		// The runtime's signal receive loop waits indefinitely on an OS
+		// note; it must run on its dedicated ordinary goroutine.
+		if name == "signal_recv" {
 			return "calls runtime host op"
 		}
 	case "runtime/debug":
@@ -827,72 +896,159 @@ func staticLocalCallee(call *ir.CallExpr, inPkg map[*ir.Func]bool) *ir.Func {
 func computeCaptureByRef(clo *ir.Func) []bool {
 	res := make([]bool, len(clo.ClosureVars))
 	writtenOrAddr := make(map[*ir.Name]bool)
-	scanMutations := func(body ir.Nodes) {
+	markMut := func(m map[*ir.Name]bool, n ir.Node) {
+		if base := frameBaseVar(n); base != nil {
+			m[base] = true
+		}
+	}
+	var scanMutations func(body ir.Nodes, m map[*ir.Name]bool, cvMap map[*ir.Name]*ir.Name)
+	scanMutations = func(body ir.Nodes, m map[*ir.Name]bool, cvMap map[*ir.Name]*ir.Name) {
+		resolve := func(n ir.Node) {
+			base := frameBaseVar(n)
+			if base == nil {
+				return
+			}
+			if cvMap != nil {
+				if mapped, ok := cvMap[base]; ok {
+					m[mapped] = true
+				}
+				return
+			}
+			m[base] = true
+		}
 		ir.VisitList(body, func(n ir.Node) {
 			switch n.Op() {
 			case ir.OADDR:
-				if nm, ok := n.(*ir.AddrExpr).X.(*ir.Name); ok {
-					writtenOrAddr[nm.Canonical()] = true
+				resolve(n.(*ir.AddrExpr).X)
+			case ir.OSLICE, ir.OSLICE3, ir.OSLICEARR, ir.OSLICE3ARR:
+				se := n.(*ir.SliceExpr)
+				if se.X != nil && se.X.Type() != nil && se.X.Type().IsArray() {
+					resolve(se.X)
 				}
 			case ir.OAS:
-				if nm, ok := n.(*ir.AssignStmt).X.(*ir.Name); ok {
-					writtenOrAddr[nm.Canonical()] = true
-				}
+				resolve(n.(*ir.AssignStmt).X)
 			case ir.OASOP:
-				if nm, ok := n.(*ir.AssignOpStmt).X.(*ir.Name); ok {
-					writtenOrAddr[nm.Canonical()] = true
-				}
+				resolve(n.(*ir.AssignOpStmt).X)
 			case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
 				for _, lhs := range n.(*ir.AssignListStmt).Lhs {
-					if nm, ok := lhs.(*ir.Name); ok {
-						writtenOrAddr[nm.Canonical()] = true
+					resolve(lhs)
+				}
+			case ir.ORANGE:
+				rn := n.(*ir.RangeStmt)
+				resolve(rn.Key)
+				resolve(rn.Value)
+			case ir.OCLOSURE:
+				ce := n.(*ir.ClosureExpr)
+				if ce.Func != nil {
+					subMap := make(map[*ir.Name]*ir.Name)
+					for _, scv := range ce.Func.ClosureVars {
+						if scv.Outer == nil {
+							continue
+						}
+						oc := scv.Outer.Canonical()
+						if cvMap != nil {
+							if mapped, ok := cvMap[oc]; ok {
+								subMap[scv.Canonical()] = mapped
+							}
+						} else {
+							subMap[scv.Canonical()] = oc
+						}
+					}
+					if len(subMap) > 0 {
+						scanMutations(ce.Func.Body, m, subMap)
 					}
 				}
 			}
 		})
 	}
-	scanMutations(clo.Body)
-	// Also scan enclosing function for mutations/address-taking of captured outer vars.
+	scanMutations(clo.Body, writtenOrAddr, nil)
+
+	// Scan enclosing function (and any sibling closures) for mutations or
+	// address-taking of captured outer variables.
 	outerWritten := make(map[*ir.Name]bool)
 	if clo.ClosureParent != nil {
-		var check func(body ir.Nodes)
-		check = func(body ir.Nodes) {
-			ir.VisitList(body, func(n ir.Node) {
-				switch n.Op() {
-				case ir.OADDR:
-					if nm, ok := n.(*ir.AddrExpr).X.(*ir.Name); ok {
-						outerWritten[nm.Canonical()] = true
+		hasDeclInInit := func(inits ir.Nodes, target *ir.Name) bool {
+			for _, st := range inits {
+				if d, ok := st.(*ir.Decl); ok && d.X != nil && d.X.Canonical() == target {
+					return true
+				}
+			}
+			return false
+		}
+		assignCount := make(map[*ir.Name]int)
+		ir.VisitList(clo.ClosureParent.Body, func(n ir.Node) {
+			switch n.Op() {
+			case ir.OADDR:
+				markMut(outerWritten, n.(*ir.AddrExpr).X)
+			case ir.OSLICE, ir.OSLICE3, ir.OSLICEARR, ir.OSLICE3ARR:
+				se := n.(*ir.SliceExpr)
+				if se.X != nil && se.X.Type() != nil && se.X.Type().IsArray() {
+					markMut(outerWritten, se.X)
+				}
+			case ir.OAS:
+				as := n.(*ir.AssignStmt)
+				if nm, ok := as.X.(*ir.Name); ok {
+					c := nm.Canonical()
+					assignCount[c]++
+					if !as.Def || !hasDeclInInit(as.Init(), c) || assignCount[c] > 1 {
+						outerWritten[c] = true
 					}
-				case ir.OAS:
-					as := n.(*ir.AssignStmt)
-					// First assignment (declaration init) is fine; track count > 1 or non-Def.
-					if nm, ok := as.X.(*ir.Name); ok && !as.Def {
-						outerWritten[nm.Canonical()] = true
-					}
-				case ir.OASOP:
-					if nm, ok := n.(*ir.AssignOpStmt).X.(*ir.Name); ok {
-						outerWritten[nm.Canonical()] = true
-					}
-				case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
-					al := n.(*ir.AssignListStmt)
-					if !al.Def {
-						for _, lhs := range al.Lhs {
-							if nm, ok := lhs.(*ir.Name); ok {
-								outerWritten[nm.Canonical()] = true
-							}
+				} else {
+					markMut(outerWritten, as.X)
+				}
+			case ir.OASOP:
+				markMut(outerWritten, n.(*ir.AssignOpStmt).X)
+			case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
+				al := n.(*ir.AssignListStmt)
+				for _, lhs := range al.Lhs {
+					if nm, ok := lhs.(*ir.Name); ok {
+						c := nm.Canonical()
+						assignCount[c]++
+						if !al.Def || !hasDeclInInit(al.Init(), c) || assignCount[c] > 1 {
+							outerWritten[c] = true
 						}
+					} else {
+						markMut(outerWritten, lhs)
 					}
 				}
-			})
-		}
-		check(clo.ClosureParent.Body)
+			case ir.ORANGE:
+				rn := n.(*ir.RangeStmt)
+				for _, lhs := range []ir.Node{rn.Key, rn.Value} {
+					if lhs == nil {
+						continue
+					}
+					if nm, ok := lhs.(*ir.Name); ok {
+						c := nm.Canonical()
+						assignCount[c]++
+						if !rn.Def || !hasDeclInInit(rn.Init(), c) || assignCount[c] > 1 {
+							outerWritten[c] = true
+						}
+					} else {
+						markMut(outerWritten, lhs)
+					}
+				}
+			case ir.OCLOSURE:
+				ce := n.(*ir.ClosureExpr)
+				if ce.Func != nil && ce.Func != clo {
+					subMap := make(map[*ir.Name]*ir.Name)
+					for _, scv := range ce.Func.ClosureVars {
+						if scv.Outer != nil {
+							subMap[scv.Canonical()] = scv.Outer.Canonical()
+						}
+					}
+					if len(subMap) > 0 {
+						scanMutations(ce.Func.Body, outerWritten, subMap)
+					}
+				}
+			}
+		})
 	}
 	for i, cv := range clo.ClosureVars {
 		canon := cv.Canonical()
 		outer := cv.Outer
 		byRef := cv.Addrtaken() || canon.Addrtaken() ||
 			writtenOrAddr[canon] ||
-			(outer != nil && (outer.Addrtaken() || outerWritten[outer.Canonical()])) ||
+			(outer != nil && (outer.Canonical().Class == ir.PPARAMOUT || outer.Addrtaken() || outerWritten[outer.Canonical()])) ||
 			cv.Type().Size() > 128
 		res[i] = byRef
 		if byRef && outer != nil {

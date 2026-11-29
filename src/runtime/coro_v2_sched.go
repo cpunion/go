@@ -96,18 +96,17 @@ type coroPanicState struct {
 const (
 	coroPRunqSize        = 512
 	coroPStealBatch      = 128
-	coroPCacheSlots      = 4
+	coroPCacheSlots      = 64
+	coroPCacheProbe      = 4
 	coroPCacheSlotCap    = 1024
 	coroPCacheSpillAt    = 128
 	coroPCacheSpillCnt   = 64
-	coroGCacheSlots      = 4
+	coroGCacheSlots      = 64
 	coroCacheBudget      = 512 << 10
 	coroCacheCreditChunk = 32 << 10
 	coroCacheCreditHigh  = 64 << 10
 	coroUnhostedShards   = 64
 	coroMaxWorkers       = 128
-	coroMaxRootSlots     = 128
-	coroTotalDrivers     = coroMaxWorkers + coroMaxRootSlots
 )
 
 type coroTypeCacheSlot struct {
@@ -153,11 +152,11 @@ var coroSched struct {
 	cacheBytes       atomic.Uintptr
 	_                cpu.CacheLinePad
 	activeDriver     atomic.Int32
-	workerCount      atomic.Int32
+	startingDriver   atomic.Int32
 	idleCount        atomic.Int32
+	standbySpawning  atomic.Int32
 	_                cpu.CacheLinePad
-	idleDrivers      [coroTotalDrivers]atomic.Uintptr // guintptr of parked driver Gs
-	rootSlotUsed     [coroMaxRootSlots]atomic.Uint32  // 0=free, 1=claimed by parked root caller
+	idleDrivers      [coroMaxWorkers]atomic.Uintptr // guintptr of parked coroWorkerMain Gs
 }
 
 func init() {
@@ -266,27 +265,36 @@ func coroEvictChain(head *coroTask, count uint16, allocSize uintptr) {
 	}
 }
 
+func coroTypeCacheHash(typ *_type) uint32 {
+	x := uintptr(unsafe.Pointer(typ))
+	x ^= x >> 13
+	x *= 0x9e3779b9
+	return uint32(x >> 16)
+}
+
 func coroSpillGlobalCache(typ *_type, allocSize uintptr, head, tail *coroTask, count uint16) {
 	if head == nil || count == 0 {
 		return
 	}
 	lock(&coroSched.cacheLock)
+	base := coroTypeCacheHash(typ) & (coroGCacheSlots - 1)
 	idx := -1
-	for i := range coroSched.globalCache {
-		if coroSched.globalCache[i].typ == typ {
+	emptyIdx := -1
+	for d := uint32(0); d < coroPCacheProbe; d++ {
+		i := int((base + d) & (coroGCacheSlots - 1))
+		gs := &coroSched.globalCache[i]
+		if gs.typ == typ {
 			idx = i
 			break
 		}
-	}
-	if idx < 0 {
-		for i := range coroSched.globalCache {
-			if coroSched.globalCache[i].young == nil && coroSched.globalCache[i].old == nil {
-				idx = i
-				coroSched.globalCache[i].typ = typ
-				coroSched.globalCache[i].allocSize = allocSize
-				break
-			}
+		if emptyIdx < 0 && gs.young == nil && gs.old == nil {
+			emptyIdx = i
 		}
+	}
+	if idx < 0 && emptyIdx >= 0 {
+		idx = emptyIdx
+		coroSched.globalCache[idx].typ = typ
+		coroSched.globalCache[idx].allocSize = allocSize
 	}
 	if idx < 0 {
 		unlock(&coroSched.cacheLock)
@@ -309,7 +317,9 @@ func coroRefillFromGlobalCache(typ *_type) (*coroTask, *coroTask, *coroTask, uin
 	var first, restHead, restTail *coroTask
 	var restCount uint16
 	var allocSize uintptr
-	for i := range coroSched.globalCache {
+	base := coroTypeCacheHash(typ) & (coroGCacheSlots - 1)
+	for d := uint32(0); d < coroPCacheProbe; d++ {
+		i := int((base + d) & (coroGCacheSlots - 1))
 		gs := &coroSched.globalCache[i]
 		if gs.typ != typ || (gs.young == nil && gs.old == nil) {
 			continue
@@ -357,16 +367,17 @@ func coroRefillFromGlobalCache(typ *_type) (*coroTask, *coroTask, *coroTask, uin
 	return first, restHead, restTail, restCount, allocSize
 }
 
-// coroAlloc allocates (or pops from the current P's 2-way *_type freelist,
+// coroAlloc allocates (or pops from the current P's hashed 2-way *_type freelist,
 // refilling in batches from the global spill cache on multi-P misses) a
 // combined struct{ coroTask; frame } object and returns its pointer.
 func coroAlloc(typ *_type) unsafe.Pointer {
 	if !raceenabled && typ != nil && typ.Size_ >= unsafe.Sizeof(coroTask{}) {
+		base := coroTypeCacheHash(typ) & (coroPCacheSlots - 1)
 		mp := acquirem()
 		if pp := mp.p.ptr(); pp != nil {
 			if ps := pp.coro.Load(); ps != nil {
-				for i := range ps.cache {
-					slot := &ps.cache[i]
+				for d := uint32(0); d < coroPCacheProbe; d++ {
+					slot := &ps.cache[(base+d)&(coroPCacheSlots-1)]
 					if slot.typ != typ {
 						continue
 					}
@@ -401,6 +412,7 @@ func coroAlloc(typ *_type) unsafe.Pointer {
 						}
 						return unsafe.Pointer(task)
 					}
+					break
 				}
 			}
 		}
@@ -419,21 +431,21 @@ func coroAlloc(typ *_type) unsafe.Pointer {
 				stashed := false
 				if ps != nil {
 					idx := -1
-					for i := range ps.cache {
+					emptyIdx := -1
+					for d := uint32(0); d < coroPCacheProbe; d++ {
+						i := int((base + d) & (coroPCacheSlots - 1))
 						if ps.cache[i].typ == typ {
 							idx = i
 							break
 						}
-					}
-					if idx < 0 {
-						for i := range ps.cache {
-							if ps.cache[i].young == nil && ps.cache[i].old == nil {
-								idx = i
-								ps.cache[i].typ = typ
-								ps.cache[i].allocSize = allocSize
-								break
-							}
+						if emptyIdx < 0 && ps.cache[i].young == nil && ps.cache[i].old == nil {
+							emptyIdx = i
 						}
+					}
+					if idx < 0 && emptyIdx >= 0 {
+						idx = emptyIdx
+						ps.cache[idx].typ = typ
+						ps.cache[idx].allocSize = allocSize
 					}
 					if idx >= 0 {
 						slot := &ps.cache[idx]
@@ -467,7 +479,7 @@ func coroAlloc(typ *_type) unsafe.Pointer {
 }
 
 // coroRecycle clears a completed combined task+frame and returns it to the
-// current P's 2-way *_type freelist if within the global 512 KiB budget.
+// current P's hashed 2-way *_type freelist if within the global 512 KiB budget.
 func coroRecycle(task *coroTask) {
 	if task == nil {
 		return
@@ -481,6 +493,7 @@ func coroRecycle(task *coroTask) {
 		return
 	}
 	typ := task.typ
+	base := coroTypeCacheHash(typ) & (coroPCacheSlots - 1)
 	allocSize := coroTypeAllocSize(typ)
 	ioSize := uintptr(0)
 	if task.ioState != nil {
@@ -499,21 +512,21 @@ func coroRecycle(task *coroTask) {
 		return
 	}
 	idx := -1
-	for i := range ps.cache {
+	emptyIdx := -1
+	for d := uint32(0); d < coroPCacheProbe; d++ {
+		i := int((base + d) & (coroPCacheSlots - 1))
 		if ps.cache[i].typ == typ {
 			idx = i
 			break
 		}
-	}
-	if idx < 0 {
-		for i := range ps.cache {
-			if ps.cache[i].young == nil && ps.cache[i].old == nil {
-				idx = i
-				ps.cache[i].typ = typ
-				ps.cache[i].allocSize = allocSize
-				break
-			}
+		if emptyIdx < 0 && ps.cache[i].young == nil && ps.cache[i].old == nil {
+			emptyIdx = i
 		}
+	}
+	if idx < 0 && emptyIdx >= 0 {
+		idx = emptyIdx
+		ps.cache[idx].typ = typ
+		ps.cache[idx].allocSize = allocSize
 	}
 	if idx < 0 {
 		releasem(mp)
@@ -788,7 +801,6 @@ func coroTryMarkPEmpty(ps *coroPState) {
 // queue on overflow) with zero global atomic contention on busy Ps, and wakes
 // the root owner directly (if applicable) or an idle helper driver.
 func coroEnqueue(task *coroTask, next bool) {
-	isRoot := task.flags&coroFlagRoot != 0
 	if raceenabled {
 		racereleasemerge(unsafe.Pointer(task))
 	}
@@ -830,9 +842,6 @@ func coroEnqueue(task *coroTask, next bool) {
 		coroSched.runqTail = task
 		coroSched.runqLen.Add(1)
 		unlock(&coroSched.lock)
-	}
-	if isRoot && coroWakeRootOwner(task) {
-		return
 	}
 	coroMaybeWakeDriver()
 }
@@ -886,9 +895,9 @@ func coroEnqueueBatch(head, tail *coroTask, count int32) {
 		coroSched.runqLen.Add(rem)
 		unlock(&coroSched.lock)
 	}
-	// Wake up to gomaxprocs - activeDriver drivers for batch fan-out (e.g. close(ch), netpoll).
+	// Wake up to gomaxprocs - (activeDriver+startingDriver) drivers for batch fan-out.
 	want := count
-	if avail := gomaxprocs - coroSched.activeDriver.Load(); want > avail {
+	if avail := gomaxprocs - (coroSched.activeDriver.Load() + coroSched.startingDriver.Load()); want > avail {
 		want = avail
 	}
 	for i := int32(0); i < want; i++ {
@@ -1170,28 +1179,81 @@ func coroStealFromOtherP() *coroTask {
 	return nil
 }
 
-// coroPopIdleDriver atomically pops one parked driver goroutine without locks
-// or write barriers (safe to call from netpollunblock).
+func coroWantIdleWorkers() int32 {
+	w := gomaxprocs
+	if w < 2 {
+		w = 2
+	}
+	if w > coroMaxWorkers {
+		w = coroMaxWorkers
+	}
+	return w
+}
+
+// coroShouldSuspendDriver reports whether an ordinary gopark reason should
+// release the current coroWorkerMain's activeDriver slot so other runnable
+// coroutines are not starved behind unlowered blocking calls.
+//
+//go:nosplit
+func coroShouldSuspendDriver(reason waitReason) bool {
+	switch reason {
+	case waitReasonIOWait,
+		waitReasonSelect,
+		waitReasonSelectNoCases,
+		waitReasonChanReceive,
+		waitReasonChanReceiveNilChan,
+		waitReasonChanSend,
+		waitReasonChanSendNilChan,
+		waitReasonSleep,
+		waitReasonSemacquire,
+		waitReasonSyncCondWait,
+		waitReasonSyncMutexLock,
+		waitReasonSyncRWMutexRLock,
+		waitReasonSyncRWMutexLock,
+		waitReasonSyncWaitGroupWait:
+		return true
+	}
+	return false
+}
+
+//go:nosplit
+func coroDriverSuspend() {
+	coroSched.activeDriver.Add(-1)
+}
+
+//go:nosplit
+func coroDriverResume() {
+	coroSched.activeDriver.Add(1)
+}
+
+// coroDriverOnPark runs on g0 in park_m right after a coroWorkerMain goroutine
+// parks in an ordinary blocking primitive and all caller locks are released.
+func coroDriverOnPark() {
+	if !coroHasWork() {
+		return
+	}
+	if coroSched.activeDriver.Load()+coroSched.startingDriver.Load() >= gomaxprocs {
+		return
+	}
+	if wgp := coroPopIdleDriver(); wgp != nil {
+		ready(wgp, 0, true)
+	}
+}
+
+// coroPopIdleDriver atomically pops one parked coroWorkerMain goroutine without
+// locks or write barriers (safe to call from netpollunblock and park_m).
+// It increments startingDriver to reserve the waking driver's slot.
 //
 //go:nowritebarrier
 func coroPopIdleDriver() *g {
 	if coroSched.idleCount.Load() <= 0 {
 		return nil
 	}
-	// Check permanent workers first, then parked root drivers.
-	nw := coroSched.workerCount.Load()
-	for i := int32(0); i < nw; i++ {
+	for i := int32(0); i < coroMaxWorkers; i++ {
 		if gp := coroSched.idleDrivers[i].Load(); gp != 0 {
 			if coroSched.idleDrivers[i].CompareAndSwap(gp, 0) {
 				coroSched.idleCount.Add(-1)
-				return (*g)(unsafe.Pointer(gp))
-			}
-		}
-	}
-	for i := int32(coroMaxWorkers); i < coroTotalDrivers; i++ {
-		if gp := coroSched.idleDrivers[i].Load(); gp != 0 {
-			if coroSched.idleDrivers[i].CompareAndSwap(gp, 0) {
-				coroSched.idleCount.Add(-1)
+				coroSched.startingDriver.Add(1)
 				return (*g)(unsafe.Pointer(gp))
 			}
 		}
@@ -1199,10 +1261,39 @@ func coroPopIdleDriver() *g {
 	return nil
 }
 
-// coroMaybeWakeDriver ensures a driver is active when work exists and CPU
-// parallelism is available. Returns true if a driver was woken or spawned.
+// coroSpawnWorker spawns a dedicated coroutine worker goroutine when
+// activeDriver+startingDriver < gomaxprocs.
+func coroSpawnWorker() bool {
+	for {
+		act := coroSched.activeDriver.Load()
+		st := coroSched.startingDriver.Load()
+		if act+st >= gomaxprocs {
+			return false
+		}
+		if coroSched.startingDriver.CompareAndSwap(st, st+1) {
+			break
+		}
+	}
+	go coroWorkerMain()
+	return true
+}
+
+// coroMaybeSpawnStandby ensures at least one standby worker is parked in
+// idleDrivers (or being spawned) so netpoll completions and ordinary gopark
+// handoffs can wake a driver without allocating on g0.
+func coroMaybeSpawnStandby() {
+	if coroSched.idleCount.Load() > 0 || coroSched.standbySpawning.Load() != 0 {
+		return
+	}
+	if coroSched.standbySpawning.CompareAndSwap(0, 1) {
+		go coroStandbyMain()
+	}
+}
+
+// coroMaybeWakeDriver ensures a worker driver is active when work exists and
+// CPU parallelism is available. Returns true if a driver was woken or spawned.
 func coroMaybeWakeDriver() bool {
-	if coroSched.activeDriver.Load() >= gomaxprocs {
+	if coroSched.activeDriver.Load()+coroSched.startingDriver.Load() >= gomaxprocs {
 		return false
 	}
 	if coroSched.idleCount.Load() > 0 {
@@ -1211,33 +1302,65 @@ func coroMaybeWakeDriver() bool {
 			return true
 		}
 	}
-	// Lazily spawn permanent helper workers up to min(gomaxprocs, coroMaxWorkers)
-	// when active drivers < gomaxprocs. On P=1 with a running root driver,
-	// activeDriver == 1 >= gomaxprocs so zero helpers are spawned; if a detached
-	// child outlives its root (or an ordinary G spawns directly), activeDriver == 0
-	// lazily admits 1 worker.
-	maxW := gomaxprocs
-	if maxW > coroMaxWorkers {
-		maxW = coroMaxWorkers
-	}
-	if maxW <= 0 {
-		return false
-	}
-	for {
-		cur := coroSched.workerCount.Load()
-		if cur >= maxW {
-			return false
-		}
-		if coroSched.workerCount.CompareAndSwap(cur, cur+1) {
-			wid := cur
-			go coroWorkerMain(wid)
-			return true
-		}
-	}
+	return coroSpawnWorker()
 }
 
-func coroWorkerMain(wid int32) {
-	coroDriverLoop(nil, wid)
+// coroEnsureStandbyWorker guarantees that either a worker will drain pending
+// work or at least one standby worker is parked in idleDrivers for future
+// netpoll / timer wakeups.
+func coroEnsureStandbyWorker() {
+	if coroHasWork() {
+		coroMaybeWakeDriver()
+	}
+	coroMaybeSpawnStandby()
+}
+
+func coroStandbyMain() {
+	gp := getg()
+	if coroHasWork() && coroSched.activeDriver.Load()+coroSched.startingDriver.Load() < gomaxprocs {
+		coroSched.activeDriver.Add(1)
+		coroSched.standbySpawning.Store(0)
+		gp.coroDriving = 1
+		coroRunWorkerBody(gp)
+		return
+	}
+	arg := coroDriverParkArg{isStandby: true}
+	gopark(coroDriverParkCommit, noescape(unsafe.Pointer(&arg)), waitReasonCoroutine, traceBlockGeneric, 1)
+	if arg.exiting {
+		if coroHasWork() {
+			coroMaybeWakeDriver()
+		}
+		return
+	}
+	coroSched.activeDriver.Add(1)
+	if !arg.cancelled {
+		coroSched.startingDriver.Add(-1)
+	}
+	gp.coroDriving = 1
+	coroRunWorkerBody(gp)
+}
+
+func coroWorkerMain() {
+	gp := getg()
+	coroSched.activeDriver.Add(1)
+	coroSched.startingDriver.Add(-1)
+	gp.coroDriving = 1
+	coroRunWorkerBody(gp)
+}
+
+func coroRunWorkerBody(gp *g) {
+	defer func() {
+		gp.coroDriving = 0
+		coroSched.activeDriver.Add(-1)
+		if coroHasWork() {
+			coroMaybeWakeDriver()
+		}
+	}()
+	coroMaybeSpawnStandby()
+	if coroHasWork() {
+		coroMaybeWakeDriver()
+	}
+	coroWorkerLoop()
 }
 
 func coroHasWork() bool {
@@ -1267,66 +1390,81 @@ func coroRunnableCount() int32 {
 }
 
 type coroDriverParkArg struct {
-	slot int32
-	root *coroTask
+	isStandby bool
+	cancelled bool
+	exiting   bool
 }
 
 func coroDriverParkCommit(gp *g, arg unsafe.Pointer) bool {
 	pa := (*coroDriverParkArg)(arg)
-	slot := &coroSched.idleDrivers[pa.slot]
-	slot.Store(uintptr(unsafe.Pointer(gp)))
-	if pa.root != nil {
-		// Record our idle slot before the full-barrier idleCount.Add(1).
-		pa.root.rootSlot.Store(uint32(pa.slot) + 1)
+	if coroSched.idleCount.Load() >= coroWantIdleWorkers() {
+		if pa.isStandby {
+			coroSched.standbySpawning.Store(0)
+		}
+		pa.cancelled = true
+		pa.exiting = true
+		return false
+	}
+	me := uintptr(unsafe.Pointer(gp))
+	slotIdx := int32(-1)
+	for i := int32(0); i < coroMaxWorkers; i++ {
+		if coroSched.idleDrivers[i].Load() == 0 && coroSched.idleDrivers[i].CompareAndSwap(0, me) {
+			slotIdx = i
+			break
+		}
+	}
+	if slotIdx < 0 {
+		if pa.isStandby {
+			coroSched.standbySpawning.Store(0)
+		}
+		pa.cancelled = true
+		pa.exiting = true
+		return false
 	}
 	coroSched.idleCount.Add(1)
+	if pa.isStandby {
+		coroSched.standbySpawning.Store(0)
+	}
 	// Dekker re-check after publishing our idle slot and full barrier.
-	if (pa.root != nil && pa.root.state.Load() == coroStateDone) || coroHasWork() {
-		if slot.CompareAndSwap(uintptr(unsafe.Pointer(gp)), 0) {
+	if coroHasWork() && coroSched.activeDriver.Load()+coroSched.startingDriver.Load() < gomaxprocs {
+		if coroSched.idleDrivers[slotIdx].CompareAndSwap(me, 0) {
 			coroSched.idleCount.Add(-1)
-			if pa.root != nil {
-				pa.root.rootSlot.Store(0)
-			}
+			pa.cancelled = true
 			return false // cancel park; stay running!
 		}
 	}
 	return true
 }
 
+type coroRootParkArg struct {
+	root *coroTask
+	io   *coroIOState
+}
+
+func coroRootParkCommit(gp *g, arg unsafe.Pointer) bool {
+	pa := (*coroRootParkArg)(arg)
+	me := uintptr(unsafe.Pointer(gp))
+	pa.io.rootOwner.Swap(me)
+	if pa.root.state.Load() == coroStateDone {
+		if pa.io.rootOwner.Swap(0) == me {
+			return false // root finished before finisher claimed us; cancel park
+		}
+		// Finisher already claimed me and called goready(gp); complete park cleanly.
+	}
+	return true
+}
+
 func coroWakeRootOwner(root *coroTask) bool {
-	slotPlus1 := root.rootSlot.Load()
-	if slotPlus1 == 0 {
+	io := root.ioState
+	if io == nil {
 		return false
 	}
-	idx := slotPlus1 - 1
-	if idx >= coroTotalDrivers {
-		return false
-	}
-	gp := coroSched.idleDrivers[idx].Load()
+	gp := io.rootOwner.Swap(0)
 	if gp == 0 || (*g)(unsafe.Pointer(gp)) == getg() {
 		return false
 	}
-	if coroSched.idleDrivers[idx].CompareAndSwap(gp, 0) {
-		coroSched.idleCount.Add(-1)
-		goready((*g)(unsafe.Pointer(gp)), 0)
-		return true
-	}
-	return false
-}
-
-func coroClaimRootSlot() int32 {
-	for i := int32(0); i < coroMaxRootSlots; i++ {
-		if coroSched.rootSlotUsed[i].Load() == 0 && coroSched.rootSlotUsed[i].CompareAndSwap(0, 1) {
-			return coroMaxWorkers + i
-		}
-	}
-	return -1
-}
-
-func coroReleaseRootSlot(slot int32) {
-	if slot >= coroMaxWorkers && slot < coroTotalDrivers {
-		coroSched.rootSlotUsed[slot-coroMaxWorkers].Store(0)
-	}
+	goready((*g)(unsafe.Pointer(gp)), 0)
+	return true
 }
 
 // coroReady transitions a Waiting/Parked task to ReadyPending or Runnable.
@@ -1362,7 +1500,7 @@ func coroRunFrame(frame unsafe.Pointer, resume func(unsafe.Pointer) uint8) {
 	task.resume = resume
 	task.flags |= coroFlagRoot
 	task.state.Store(coroStateRunning)
-	coroDriverLoop(task, -1)
+	coroRunRoot(task)
 	if raceenabled {
 		raceacquire(unsafe.Pointer(task))
 	}
@@ -1516,25 +1654,18 @@ func coroInvokePlainDefer(task *coroTask, fn func()) {
 	fn()
 }
 
-// coroDriverLoop executes stackless coroutine tasks directly on the calling Go
-// goroutine's stack (managed-coro). When root != nil, it returns as soon as
-// root completes; when root == nil, it is a permanent multi-P helper worker.
-func coroDriverLoop(root *coroTask, workerID int32) {
-	coroSched.activeDriver.Add(1)
-	defer func() {
-		coroSched.activeDriver.Add(-1)
-		if coroHasWork() {
-			coroMaybeWakeDriver()
-		}
-	}()
-
-	var task *coroTask
-	if root != nil {
-		task = root
-	}
+// coroRunRoot executes a synchronous root coroutine (and its structured await
+// children and defers) directly on the calling G without ever stealing
+// unrelated tasks from the shared coroutine run queue. This prevents a caller
+// stack (including nested synchronous calls inside net/http) from being pinned
+// beneath an unrelated long-lived coroutine. If root suspends, dedicated
+// coroWorkerMain workers resume it to completion and wake the calling G once
+// root reaches coroStateDone.
+func coroRunRoot(root *coroTask) {
+	task := root
 	startTerminal := false
 	for {
-		done, nextTask, nextTerminal := coroDriverStepLoop(root, workerID, task, startTerminal)
+		done, nextTask, nextTerminal := coroRootStepLoop(root, task, startTerminal)
 		if done {
 			return
 		}
@@ -1543,7 +1674,199 @@ func coroDriverLoop(root *coroTask, workerID int32) {
 	}
 }
 
-func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTerminal bool) (done bool, nextTask *coroTask, nextTerminal bool) {
+func coroRootStepLoop(root *coroTask, task *coroTask, startTerminal bool) (done bool, nextTask *coroTask, nextTerminal bool) {
+	var active *coroTask
+	defer func() {
+		if active != nil {
+			if r := recover(); r != nil {
+				coroPanic(unsafe.Pointer(active), r)
+				done = false
+				nextTask = active
+				nextTerminal = true
+			}
+		}
+	}()
+
+	stepBudget := uint8(0)
+	var action uint8
+	var io *coroIOState
+
+	for {
+		if startTerminal && task != nil {
+			startTerminal = false
+			goto handleTerminal
+		}
+	resume:
+		if task.flags&(coroFlagChanSend|coroFlagSelectPending|coroFlagIOPending) != 0 {
+			if task.flags&coroFlagChanSend != 0 {
+				task.flags &^= coroFlagChanSend
+				if task.semaTicket.Swap(0) != 0 {
+					coroPanic(unsafe.Pointer(task), plainError("send on closed channel"))
+					goto handleTerminal
+				}
+			}
+			if task.flags&coroFlagSelectPending != 0 {
+				if coroSelectFinish(task) {
+					goto handleTerminal
+				}
+			}
+			if task.flags&coroFlagIOPending != 0 {
+				if coroCompleteIO(task) {
+					goto handleWait
+				}
+			}
+		}
+
+		stepBudget++
+		if stepBudget&63 == 0 && getg().preempt {
+			gp := getg()
+			wasDriving := gp.coroDriving == 1
+			if wasDriving {
+				gp.coroDriving = 0
+				coroSched.activeDriver.Add(-1)
+			}
+			if coroHasWork() {
+				coroMaybeWakeDriver()
+			}
+			Gosched()
+			if wasDriving {
+				coroSched.activeDriver.Add(1)
+				gp.coroDriving = 1
+			}
+		}
+
+		active = task
+		action = task.resume(unsafe.Pointer(task))
+		active = nil
+
+		switch action {
+		case coroActionComplete:
+			if task.defers != nil {
+				if child := coroRunDefers(task); child != nil {
+					task = child
+					goto resume
+				}
+			}
+			if task.panicBox != nil && (task.panicBox.active || task.panicBox.goexit) {
+				goto handleTerminal
+			}
+			task = coroFinishTask(task, root)
+			if task != nil {
+				goto resume
+			}
+			return true, nil, false
+
+		case coroActionSwitch:
+			child := task.next
+			task.next = nil
+			if child == nil {
+				throw("runtime: coroActionSwitch without child")
+			}
+			task = child
+			goto resume
+
+		case coroActionYield:
+			if coroHasWork() || getg().preempt {
+				gp := getg()
+				wasDriving := gp.coroDriving == 1
+				if wasDriving {
+					gp.coroDriving = 0
+					coroSched.activeDriver.Add(-1)
+				}
+				if coroHasWork() {
+					coroMaybeWakeDriver()
+				}
+				Gosched()
+				if wasDriving {
+					coroSched.activeDriver.Add(1)
+					gp.coroDriving = 1
+				}
+			}
+			goto resume
+
+		case coroActionWait:
+			goto handleWait
+
+		case coroActionPanic, coroActionGoexit:
+			goto handleTerminal
+
+		default:
+			throw("runtime: invalid coroutine resume action")
+		}
+
+	handleWait:
+		// Allocate root.ioState BEFORE publishing task as Parked so a worker
+		// finishing root on another thread always observes root.ioState != nil.
+		io = root.ensureIOState()
+		if raceenabled {
+			racereleasemerge(unsafe.Pointer(task))
+		}
+		if task.state.CompareAndSwap(coroStateWaiting, coroStateParked) {
+			gp := getg()
+			wasDriving := gp.coroDriving == 1
+			if wasDriving {
+				gp.coroDriving = 0
+				coroSched.activeDriver.Add(-1)
+			}
+			coroEnsureStandbyWorker()
+			for root.state.Load() != coroStateDone {
+				arg := coroRootParkArg{root: root, io: io}
+				gopark(coroRootParkCommit, noescape(unsafe.Pointer(&arg)), waitReasonCoroutine, traceBlockGeneric, 1)
+			}
+			if wasDriving {
+				coroSched.activeDriver.Add(1)
+				gp.coroDriving = 1
+			}
+			return true, nil, false
+		}
+		if !task.state.CompareAndSwap(coroStateWaiting|coroFlagReadyPending, coroStateRunning) {
+			throw("runtime: invalid coroActionWait transition")
+		}
+		if raceenabled {
+			raceacquire(unsafe.Pointer(task))
+		}
+		goto resume
+
+	handleTerminal:
+		if task.defers != nil {
+			if child := coroRunDefers(task); child != nil {
+				task = child
+				goto resume
+			}
+		}
+		if task.panicBox != nil && !task.panicBox.active && !task.panicBox.goexit {
+			task = coroFinishTask(task, root)
+			if task != nil {
+				goto resume
+			}
+			return true, nil, false
+		}
+		task = coroFinishTerminal(task, root)
+		if task != nil {
+			goto resume
+		}
+		return true, nil, false
+	}
+}
+
+// coroWorkerLoop executes stackless coroutine tasks on a dedicated helper
+// goroutine (coroWorkerMain / coroStandbyMain). When idle or excess above
+// gomaxprocs, workers dynamically claim a free slot in idleDrivers up to
+// coroWantIdleWorkers() and excess workers exit cleanly.
+func coroWorkerLoop() {
+	var task *coroTask
+	startTerminal := false
+	for {
+		done, nextTask, nextTerminal := coroDriverStepLoop(task, startTerminal)
+		if done {
+			return
+		}
+		task = nextTask
+		startTerminal = nextTerminal
+	}
+}
+
+func coroDriverStepLoop(task *coroTask, startTerminal bool) (done bool, nextTask *coroTask, nextTerminal bool) {
 	var active *coroTask
 	defer func() {
 		if active != nil {
@@ -1570,28 +1893,25 @@ func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTer
 			goto handleTerminal
 		}
 		if task == nil {
-			if root != nil && root.state.Load() == coroStateDone {
-				return true, nil, false
-			}
-			// Drain ready direct-netpoll completions before dequeuing runq.
-			if readyTask := coroDrainNetpollOne(); readyTask != nil {
-				task = readyTask
-				ioProbeMisses = 0
-				lastProbedIO = nil
-			} else {
-				task = coroDequeue()
-				if task != nil {
+			excess := coroSched.activeDriver.Load() > gomaxprocs
+			if !excess {
+				// Drain ready direct-netpoll completions before dequeuing runq.
+				if readyTask := coroDrainNetpollOne(); readyTask != nil {
+					task = readyTask
 					ioProbeMisses = 0
 					lastProbedIO = nil
+				} else {
+					task = coroDequeue()
+					if task != nil {
+						ioProbeMisses = 0
+						lastProbedIO = nil
+					}
 				}
 			}
 			if task == nil {
-				if root != nil && root.state.Load() == coroStateDone {
-					return true, nil, false
-				}
 				// Before parking, try directly polling a peer parked I/O task when
 				// this driver recently performed work (avoids kevent/epoll + futex trip).
-				if didWork && ioProbeMisses < 4 {
+				if !excess && didWork && ioProbeMisses < 4 {
 					if claimed := coroTryPollParkedIO(lastParkedIO, lastProbedIO); claimed != nil {
 						lastProbedIO = claimed
 						ioProbeMisses++
@@ -1599,29 +1919,31 @@ func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTer
 						goto resume
 					}
 				}
+				// Fast exit when idle standby pool is already full.
+				if coroSched.idleCount.Load() >= coroWantIdleWorkers() {
+					return true, nil, false
+				}
 				didWork = false
 				ioProbeMisses = 0
 				lastParkedIO = nil
 				lastProbedIO = nil
-				var slot int32
-				if workerID >= 0 {
-					slot = workerID
-				} else {
-					slot = coroClaimRootSlot()
-					if slot < 0 {
-						Gosched()
-						continue
-					}
-				}
-				arg := coroDriverParkArg{slot: slot, root: root}
+				arg := coroDriverParkArg{}
+				gp := getg()
+				gp.coroDriving = 0
 				coroSched.activeDriver.Add(-1)
 				gopark(coroDriverParkCommit, noescape(unsafe.Pointer(&arg)), waitReasonCoroutine, traceBlockGeneric, 1)
 				coroSched.activeDriver.Add(1)
-				if root != nil {
-					root.rootSlot.Store(0)
-					coroReleaseRootSlot(slot)
-					if root.state.Load() == coroStateDone {
-						return true, nil, false
+				if !arg.cancelled {
+					coroSched.startingDriver.Add(-1)
+				}
+				gp.coroDriving = 1
+				if arg.exiting {
+					return true, nil, false
+				}
+				if !arg.cancelled {
+					coroMaybeSpawnStandby()
+					if coroHasWork() {
+						coroMaybeWakeDriver()
 					}
 				}
 				continue
@@ -1630,34 +1952,40 @@ func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTer
 		}
 
 	resume:
-		// Perform deferred cleanup for multi-case select or direct netpoll I/O
-		// now that this driver exclusively owns task.
-		if task.flags&coroFlagSelectPending != 0 {
-			if coroSelectFinish(task) {
-				goto handleTerminal
+		// Perform deferred cleanup for blocked channel sends, multi-case select,
+		// or direct netpoll I/O now that this driver exclusively owns task.
+		if task.flags&(coroFlagChanSend|coroFlagSelectPending|coroFlagIOPending) != 0 {
+			if task.flags&coroFlagChanSend != 0 {
+				task.flags &^= coroFlagChanSend
+				if task.semaTicket.Swap(0) != 0 {
+					coroPanic(unsafe.Pointer(task), plainError("send on closed channel"))
+					goto handleTerminal
+				}
 			}
-		}
-		if task.flags&coroFlagIOPending != 0 {
-			if coroCompleteIO(task) {
-				goto handleWait
+			if task.flags&coroFlagSelectPending != 0 {
+				if coroSelectFinish(task) {
+					goto handleTerminal
+				}
 			}
-			// Direct I/O completed! Reset probe misses so we can chain to the peer.
-			ioProbeMisses = 0
-			lastProbedIO = nil
+			if task.flags&coroFlagIOPending != 0 {
+				if coroCompleteIO(task) {
+					goto handleWait
+				}
+				// Direct I/O completed! Reset probe misses so we can chain to the peer.
+				ioProbeMisses = 0
+				lastProbedIO = nil
+			}
 		}
 
 		// Periodically honor Go scheduler preemption across all coroutine actions
 		// (channel ping-pong, sync.Mutex loops, deep awaits, I/O), not only Gosched.
 		stepBudget++
 		if stepBudget&63 == 0 && getg().preempt {
-			if root == nil || task != root || coroHasWork() {
-				task.state.Store(coroStateRunnable)
-				coroEnqueue(task, false)
-				task = nil
-				Gosched()
-				continue
-			}
+			task.state.Store(coroStateRunnable)
+			coroEnqueue(task, false)
+			task = nil
 			Gosched()
+			continue
 		}
 
 		didWork = true
@@ -1676,7 +2004,7 @@ func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTer
 			if task.panicBox != nil && (task.panicBox.active || task.panicBox.goexit) {
 				goto handleTerminal
 			}
-			task = coroFinishTask(task, root)
+			task = coroFinishTask(task, nil)
 			if task != nil {
 				goto resume
 			}
@@ -1695,15 +2023,11 @@ func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTer
 			yieldBudget++
 			// Periodically check preemption / host goroutines so ordinary Gs never starve.
 			if yieldBudget&63 == 0 || getg().preempt {
-				if root == nil || task != root || coroHasWork() {
-					task.state.Store(coroStateRunnable)
-					coroEnqueue(task, false)
-					task = nil
-					Gosched()
-					continue
-				}
+				task.state.Store(coroStateRunnable)
+				coroEnqueue(task, false)
+				task = nil
 				Gosched()
-				goto resume
+				continue
 			}
 			// Fast path: if no other coroutine work is pending, continue directly!
 			if !coroHasWork() {
@@ -1760,13 +2084,13 @@ func coroDriverStepLoop(root *coroTask, workerID int32, task *coroTask, startTer
 		}
 		if task.panicBox != nil && !task.panicBox.active && !task.panicBox.goexit {
 			// Recovered inside a defer! Complete normally.
-			task = coroFinishTask(task, root)
+			task = coroFinishTask(task, nil)
 			if task != nil {
 				goto resume
 			}
 			continue
 		}
-		task = coroFinishTerminal(task, root)
+		task = coroFinishTerminal(task, nil)
 		if task != nil {
 			goto resume
 		}

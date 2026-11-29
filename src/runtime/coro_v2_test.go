@@ -7,8 +7,10 @@
 package runtime_test
 
 import (
+	"internal/race"
 	"runtime"
 	"runtime/metrics"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -457,4 +459,151 @@ func TestCoroV2GOMAXPROCSShrinkDeterministic(t *testing.T) {
 	if done != int64(N) || hits != int64(N) {
 		t.Fatalf("after 4->1 shrink: done=%d hits=%d, want %d", done, hits, N)
 	}
+}
+
+func TestCoroV2SelectImmediateWakeAndCancelRace(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	type selRaceFrame struct {
+		hdr      runtime.CoroV2Header
+		state    uint32
+		dataCh   chan int
+		cancelCh chan struct{}
+		val      int
+		chosen   int
+		ok       bool
+		done     *atomic.Int64
+	}
+	typ := runtime.CoroV2TypeOfForTest(selRaceFrame{})
+
+	const rounds = 40
+	const batch = 64
+	for r := 0; r < rounds; r++ {
+		var done atomic.Int64
+		cancelChs := make([]chan struct{}, batch)
+		var wg sync.WaitGroup
+		for i := 0; i < batch; i++ {
+			dataCh := make(chan int)
+			cancelCh := make(chan struct{})
+			cancelChs[i] = cancelCh
+
+			fp := runtime.CoroV2AllocForTest(typ)
+			f := (*selRaceFrame)(fp)
+			f.dataCh = dataCh
+			f.cancelCh = cancelCh
+			f.chosen = -1
+			f.done = &done
+			runtime.CoroV2SpawnFrameForTest(nil, fp, func(ctx unsafe.Pointer) uint8 {
+				sf := (*selRaceFrame)(ctx)
+				switch sf.state {
+				case 0:
+					sf.state = 1
+					cases := []runtime.CoroV2SelectCaseForTest{
+						{Ch: sf.dataCh, Elem: unsafe.Pointer(&sf.val)},
+						{Ch: sf.cancelCh, Elem: nil},
+					}
+					if runtime.CoroV2SelectForTest(ctx, cases, 0, 2, true, &sf.chosen, &sf.ok) {
+						return runtime.CoroV2ActionWaitForTest()
+					}
+					sf.done.Add(1)
+					return runtime.CoroV2ActionCompleteForTest()
+				default:
+					if sf.chosen != 0 && sf.chosen != 1 {
+						panic("coro select resumed without running coroSelectFinish")
+					}
+					sf.done.Add(1)
+					return runtime.CoroV2ActionCompleteForTest()
+				}
+			})
+
+			// Immediately race a sender on dataCh so coroChanWake collides with
+			// handleWait / coroTrackParked on unhosted frames.
+			wg.Add(1)
+			go func(dc chan int, cc chan struct{}, closeEarly bool) {
+				defer wg.Done()
+				if closeEarly {
+					close(cc)
+					select {
+					case dc <- 1:
+					default:
+					}
+					return
+				}
+				select {
+				case dc <- 1:
+				case <-cc:
+				}
+			}(dataCh, cancelCh, i%4 == 0)
+		}
+
+		// Wait for all coroutines to finish and recycle, then close remaining cancelChs.
+		// If any coroFlagSelectPending was lost, a stale isSelect sudog would fire here
+		// against a recycled/zeroed task and crash in coroChanCloseWake.
+		deadline := time.Now().Add(5 * time.Second)
+		for done.Load() < batch {
+			if time.Now().After(deadline) {
+				t.Fatalf("round %d timed out: done=%d/%d", r, done.Load(), batch)
+			}
+			runtime.Gosched()
+		}
+		runtime.GC() // Force eviction of any cached frames / ioStates before closing cancelChs.
+		for i, cc := range cancelChs {
+			if i%4 != 0 {
+				close(cc)
+			}
+		}
+		wg.Wait()
+	}
+}
+
+func TestCoroV2BlockedSendOnClosedChannel(t *testing.T) {
+	if race.Enabled {
+		t.Skip("concurrent send and close is an intentional data race under -race")
+	}
+	type sendFrame struct {
+		hdr       runtime.CoroV2Header
+		state     uint32
+		ch        chan int
+		val       int
+		afterSend bool
+		recovered any
+	}
+	typ := runtime.CoroV2TypeOfForTest(sendFrame{})
+	ch := make(chan int)
+
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		close(ch)
+	}()
+
+	fp := runtime.CoroV2AllocForTest(typ)
+	f := (*sendFrame)(fp)
+	f.ch = ch
+	f.val = 7
+	runtime.CoroV2RunFrameForTest(fp, func(ctx unsafe.Pointer) uint8 {
+		sf := (*sendFrame)(ctx)
+		switch sf.state {
+		case 0:
+			sf.state = 1
+			runtime.CoroV2DeferForTest(ctx, func() {
+				sf.recovered = runtime.CoroV2RecoverForTest(ctx)
+			})
+			if runtime.CoroV2ChanSendForTest(ctx, sf.ch, unsafe.Pointer(&sf.val)) {
+				return runtime.CoroV2ActionWaitForTest()
+			}
+			sf.afterSend = true
+			return runtime.CoroV2ActionCompleteForTest()
+		default:
+			sf.afterSend = true
+			return runtime.CoroV2ActionCompleteForTest()
+		}
+	})
+	if f.afterSend {
+		t.Fatalf("post-send state executed despite channel closing while blocked")
+	}
+	if f.recovered == nil {
+		t.Fatalf("expected send-on-closed-channel panic to be recovered")
+	}
+	runtime.CoroV2ReleaseFrameForTest(fp)
 }

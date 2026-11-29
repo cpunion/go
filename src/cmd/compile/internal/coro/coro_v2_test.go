@@ -5,12 +5,14 @@
 package coro_test
 
 import (
+	"context"
 	"internal/testenv"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const e2eProgram = `package main
@@ -21,9 +23,78 @@ import (
 	"net"
 	"os"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"time"
 )
+
+// Regression for a discarded outer call whose argument suspends.
+//go:noinline
+func addValue(dst *int, v int) int {
+	*dst += v
+	return *dst
+}
+
+func testDiscardedCall() {
+	ch := make(chan int, 1)
+	ch <- 7
+	total := 2
+	_ = addValue(&total, <-ch)
+	if total != 9 {
+		panic("discarded call lost its side effect")
+	}
+}
+
+type directReceiver struct{ value *int }
+
+func (r directReceiver) SendValue(out chan<- int) {
+	runtime.Gosched()
+	out <- *r.value
+}
+
+//go:noinline
+func sendViaInterface(r interface{ SendValue(chan<- int) }, out chan<- int) {
+	r.SendValue(out)
+	go r.SendValue(out)
+}
+
+func testDirectReceiver() {
+	v := 37
+	r := directReceiver{&v}
+	out := make(chan int, 4)
+	sendViaInterface(r, out)
+	sendViaInterface(&r, out)
+	for i := 0; i < 4; i++ {
+		if <-out != v {
+			panic("incorrect interface receiver")
+		}
+	}
+}
+
+func testInlinedAtomicLoad() {
+	var slot atomic.Value
+	slot.Store(42)
+	runtime.Gosched()
+	if got := slot.Load(); got != 42 {
+		panic(fmt.Sprintf("atomic.Value.Load() = %v, want 42", got))
+	}
+}
+
+func makeReader(value int) func() int {
+	runtime.Gosched()
+	return func() int {
+		runtime.Gosched()
+		return value
+	}
+}
+
+func testClosureAfterReturn() {
+	first, second := makeReader(11), makeReader(22)
+	runtime.GC()
+	if first() != 11 || second() != 22 {
+		panic("closure captured a recycled frame")
+	}
+}
 
 // 1. Channels, close, comma-ok, range over chan
 func testChannels() {
@@ -527,9 +598,164 @@ func testDeferPanicRecoverGoexit() {
 	}
 }
 
+// Regression for escaping interior addresses (&local, arr[:]) and by-ref go captures
+// across suspension points: recycled frames must never clobber escaped pointers.
+//go:noinline
+func returnEscapingPtr(v int) *int {
+	x := v
+	runtime.Gosched()
+	return &x
+}
+
+//go:noinline
+func returnEscapingArrSlice(v byte) []byte {
+	var arr [16]byte
+	arr[0] = v
+	runtime.Gosched()
+	arr[15] = v ^ 0x5a
+	return arr[:]
+}
+
+//go:noinline
+func spawnByRefAfterReturn(v int, gate chan struct{}, out chan int) {
+	x := v
+	runtime.Gosched()
+	go func() {
+		<-gate
+		out <- x
+	}()
+}
+
+// Regression for suspending defer capturing named return (PPARAMOUT),
+// short-decl reassignment (n, err := ...), and sibling-closure mutations.
+//go:noinline
+func namedReturnSuspendingDefer(fail bool, observed *error) (_ int, err error) {
+	defer func() {
+		runtime.Gosched()
+		*observed = err
+	}()
+	runtime.Gosched()
+	if fail {
+		return 0, fmt.Errorf("named-ret-err")
+	}
+	return 7, nil
+}
+
+//go:noinline
+func shortDeclReassignDefer(observed *error) error {
+	var err error
+	defer func() {
+		runtime.Gosched()
+		*observed = err
+	}()
+	n, err := func() (int, error) {
+		runtime.Gosched()
+		return 1, fmt.Errorf("short-decl-err")
+	}()
+	_ = n
+	return err
+}
+
+func testNamedReturnAndReassignDeferCapture() {
+	var obs1 error
+	_, err1 := namedReturnSuspendingDefer(true, &obs1)
+	if err1 == nil || obs1 == nil || obs1.Error() != "named-ret-err" {
+		panic(fmt.Sprintf("namedReturnSuspendingDefer: err=%v obs=%v", err1, obs1))
+	}
+	var obs2 error
+	err2 := shortDeclReassignDefer(&obs2)
+	if err2 == nil || obs2 == nil || obs2.Error() != "short-decl-err" {
+		panic(fmt.Sprintf("shortDeclReassignDefer: err=%v obs=%v", err2, obs2))
+	}
+}
+
+func testEscapingFrameAddrs() {
+	testNamedReturnAndReassignDeferCapture()
+	ptrs := make([]*int, 64)
+	slices := make([][]byte, 64)
+	for i := range ptrs {
+		ptrs[i] = returnEscapingPtr(1000 + i)
+		slices[i] = returnEscapingArrSlice(byte(i + 1))
+	}
+	for i, p := range ptrs {
+		if *p != 1000+i {
+			panic(fmt.Sprintf("returnEscapingPtr[%d]=%d want %d", i, *p, 1000+i))
+		}
+		b := slices[i]
+		if b[0] != byte(i+1) || b[15] != byte(i+1)^0x5a {
+			panic(fmt.Sprintf("returnEscapingArrSlice[%d]=%x,%x", i, b[0], b[15]))
+		}
+	}
+
+	gate := make(chan struct{})
+	out := make(chan int, 32)
+	for i := 0; i < 32; i++ {
+		spawnByRefAfterReturn(2000+i, gate, out)
+	}
+	close(gate)
+	sum := 0
+	for i := 0; i < 32; i++ {
+		sum += <-out
+	}
+	want := 32*2000 + 31*32/2
+	if sum != want {
+		panic(fmt.Sprintf("spawnByRefAfterReturn sum=%d want %d", sum, want))
+	}
+}
+
+// Unlowered helper (sync.Once.Do disqualifies lowering) that blocks in ordinary gopark.
+//go:noinline
+func ordinaryBlockOnChan(gate <-chan struct{}) {
+	var once sync.Once
+	once.Do(func() {
+		<-gate
+	})
+}
+
+// Regression for ordinary gopark driver handoff and >128 slot-pooled idleDrivers overflow.
+func testOrdinaryBlockingHandoff() {
+	const blockers = 144 // exceeds coroMaxWorkers (128)
+	gate := make(chan struct{})
+	doneBlock := make(chan struct{}, blockers)
+	for i := 0; i < blockers; i++ {
+		go func() {
+			runtime.Gosched()
+			ordinaryBlockOnChan(gate)
+			doneBlock <- struct{}{}
+		}()
+	}
+	// Spawn independent coroutine work that must complete while all 144 blockers are parked.
+	const workers = 16
+	res := make(chan int, workers)
+	for i := 0; i < workers; i++ {
+		id := i
+		go func() {
+			runtime.Gosched()
+			res <- id + 1
+		}()
+	}
+	got := 0
+	for i := 0; i < workers; i++ {
+		got += <-res
+	}
+	if got != workers*(workers+1)/2 {
+		panic(fmt.Sprintf("ordinaryBlockingHandoff got=%d", got))
+	}
+	close(gate)
+	for i := 0; i < blockers; i++ {
+		<-doneBlock
+	}
+}
+
 func main() {
 	for _, p := range []int{1, 2, 4} {
 		runtime.GOMAXPROCS(p)
+		testDiscardedCall()
+		testDirectReceiver()
+		testClosureAfterReturn()
+		testInlinedAtomicLoad()
+		testEscapingFrameAddrs()
+		testOrdinaryBlockingHandoff()
 		testChannels()
 		testSelect()
 		testDynamicDispatch()
@@ -617,4 +843,517 @@ func TestCoroV2EndToEnd(t *testing.T) {
 	runMode("coro_staticlockranking", "coro,staticlockranking", []string{"-gcflags=-d=coro=4"})
 	runMode("coro_race", "coro", []string{"-race", "-gcflags=-d=coro=4"})
 	runMode("nocoro", "nocoro", nil)
+}
+
+func TestCoroV2HTTPKeepAliveGzipAndCrossPkgMethod(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	goBin := testenv.GoToolPath(t)
+
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module corotest\n\ngo 1.24\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	subSrc := `package sub
+
+import (
+	"runtime"
+	"strings"
+)
+
+type Worker struct {
+	Bias int
+}
+
+//go:noinline
+func (w *Worker) Ping(ch chan int) (int, bool) {
+	v := <-ch
+	var pcs [32]uintptr
+	n := runtime.Callers(1, pcs[:])
+	frames := runtime.CallersFrames(pcs[:n])
+	coroRunFrameCount := 0
+	for {
+		f, more := frames.Next()
+		if strings.HasSuffix(f.Function, "runtime.coroRunFrame") {
+			coroRunFrameCount++
+		}
+		if !more {
+			break
+		}
+	}
+	// When called via cross-package OMETHEXPR termDynAwait from a lowered caller,
+	// there must be at most 1 outer coroRunFrame (0 nested coroRunFrame).
+	return v + w.Bias, coroRunFrameCount <= 1
+}
+`
+	if err := os.WriteFile(filepath.Join(subDir, "sub.go"), []byte(subSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+	mainSrc := `package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"context"
+	"corotest/sub"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"sync"
+	"time"
+)
+
+func testCrossPkgMethod() {
+	w := &sub.Worker{Bias: 7}
+	ch := make(chan int, 1)
+	ch <- 35
+	got, stackless := w.Ping(ch)
+	if got != 42 {
+		panic(fmt.Sprintf("Ping got=%d want 42", got))
+	}
+	if os.Getenv("CHECK_STACKLESS") == "1" && !stackless {
+		panic("cross-package concrete method call nested coroRunFrame instead of termDynAwait")
+	}
+}
+
+func testGzipRoundTrip() {
+	for i := 0; i < 8; i++ {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		msg := fmt.Sprintf("coro gzip payload %d", i)
+		if _, err := zw.Write([]byte(msg)); err != nil {
+			panic(err)
+		}
+		if err := zw.Close(); err != nil {
+			panic(err)
+		}
+		zr, err := gzip.NewReader(&buf)
+		if err != nil {
+			panic(err)
+		}
+		out, err := io.ReadAll(zr)
+		zr.Close()
+		if err != nil || string(out) != msg {
+			panic(fmt.Sprintf("gzip mismatch: got=%q err=%v", out, err))
+		}
+	}
+}
+
+func testHTTPKeepAlive() {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "hello")
+	}))
+	defer srv.Close()
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	// Sequential keep-alive reuse on the same connection.
+	for i := 0; i < 4; i++ {
+		resp, err := client.Get(srv.URL)
+		if err != nil {
+			panic(err)
+		}
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		if err != nil || resp.StatusCode != 200 || string(body) != "hello" {
+			panic(fmt.Sprintf("seq %d: status=%d body=%q err=%v", i, resp.StatusCode, body, err))
+		}
+	}
+	// Concurrent keep-alive fan-out.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 16)
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 4; j++ {
+				resp, err := client.Get(srv.URL)
+				if err != nil {
+					errCh <- err
+					return
+				}
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				if err != nil || resp.StatusCode != 200 || string(body) != "hello" {
+					errCh <- fmt.Errorf("status=%d body=%q err=%v", resp.StatusCode, body, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		panic(err)
+	}
+	client.CloseIdleConnections()
+}
+
+// Regression for MaxConnsPerHost connection cleanup under cancellation
+// (exercises net/http.(*Transport).getConn's suspending defer reading named return err).
+func testHTTPMaxConnsCancel() {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("slow") == "1" {
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	tr := &http.Transport{
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		MaxConnsPerHost:     8,
+		DisableCompression:  true,
+	}
+	client := &http.Client{Transport: tr}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 12; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				ctx := context.Background()
+				var cancel context.CancelFunc
+				u := srv.URL
+				if (wid+i)%2 == 0 {
+					u = srv.URL + "?slow=1"
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(1+(i%3))*time.Millisecond)
+				}
+				req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+				resp, err := client.Do(req)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	tr.CloseIdleConnections()
+}
+
+func main() {
+	testCrossPkgMethod()
+	testGzipRoundTrip()
+	testHTTPKeepAlive()
+	testHTTPMaxConnsCancel()
+	fmt.Printf("HTTP_GZIP_OK P=%d\n", runtime.GOMAXPROCS(0))
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte(mainSrc), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name           string
+		gcflags        string
+		checkStackless bool
+	}{
+		{name: "net_http_only", gcflags: "net/http=-d=coro=4", checkStackless: false},
+		{name: "all_default_inline", gcflags: "all=-d=coro=4", checkStackless: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+tc.name)
+			build := exec.Command(goBin, "build", "-gcflags="+tc.gcflags, "-o", bin, ".")
+			build.Dir = dir
+			build.Env = append(os.Environ(), "GOEXPERIMENT=coro")
+			if out, err := build.CombinedOutput(); err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			for _, p := range []string{"1", "2", "4"} {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				run := exec.CommandContext(ctx, bin)
+				env := append(os.Environ(), "GOMAXPROCS="+p)
+				if tc.checkStackless {
+					env = append(env, "CHECK_STACKLESS=1")
+				}
+				run.Env = env
+				out, err := run.CombinedOutput()
+				cancel()
+				if err != nil {
+					t.Fatalf("P=%s failed: %v\n%s", p, err, out)
+				}
+				want := "HTTP_GZIP_OK P=" + p
+				if strings.TrimSpace(string(out)) != want {
+					t.Fatalf("P=%s output=%q want %q", p, out, want)
+				}
+			}
+		})
+	}
+}
+
+// multiAssignProgram exercises Go's two-phase assignment semantics across
+// suspension points: phase 1 evaluates LHS index/indirection operands and the
+// RHS in the usual order; phase 2 performs the writes left to right.
+const multiAssignProgram = `package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+var trace int
+var sendDest, sendSecond chan int
+
+//go:noinline
+func chooseChan() chan int { trace = trace*10 + 1; return sendDest }
+
+//go:noinline
+func sendVal() int { runtime.Gosched(); trace = trace*10 + 2; sendDest = sendSecond; return 7 }
+
+//go:noinline
+func index() int { trace = trace*10 + 1; return 0 }
+
+//go:noinline
+func key() int { trace = trace*10 + 3; return 9 }
+
+//go:noinline
+func pause() int { runtime.Gosched(); trace = trace*10 + 2; return 7 }
+
+//go:noinline
+func first() int { trace = trace*10 + 1; return 0 }
+
+//go:noinline
+func suspendIndex() int { runtime.Gosched(); trace = trace*10 + 2; return 0 }
+
+//go:noinline
+func combine(a, b int) int { return a + b }
+
+//go:noinline
+func result() (int, int) { runtime.Gosched(); trace = trace*10 + 3; return 7, 8 }
+
+//go:noinline
+func pairL2(a, b int) (int, int) { runtime.Gosched(); trace = trace*10 + 3; return a + 7, b + 8 }
+
+type box struct{ base int }
+
+//go:noinline
+func getBox() *box { trace = trace*10 + 4; return &box{base: 0} }
+
+//go:noinline
+func (b *box) add(x, y int) int { return b.base + x + y }
+
+// pair is inlinable and does not suspend by itself.
+func pair(v int) (int, int) { return 1, v }
+
+// pairS is inlinable and suspends inside its body.
+func pairS(v int) (int, int) { runtime.Gosched(); return 1, v }
+
+// pairL is a lowered callee reached through an await.
+//go:noinline
+func pairL(v int) (int, int) { runtime.Gosched(); return 1, v }
+
+func caseA() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = pair(pause()); return fmt.Sprint("A i=", i, " a=", a, " t=", trace) }
+func caseB() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = pair(pause()); return fmt.Sprint("B a=", a, " x=", x, " t=", trace) }
+func caseC() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = pairL(7); return fmt.Sprint("C i=", i, " a=", a) }
+func caseD() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = pairL(pause()); return fmt.Sprint("D a=", a, " x=", x, " t=", trace) }
+func caseE() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = pairS(pause()); return fmt.Sprint("E i=", i, " a=", a, " t=", trace) }
+func caseF() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = pairS(pause()); return fmt.Sprint("F a=", a, " x=", x, " t=", trace) }
+func caseG() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = 1, pause(); return fmt.Sprint("G i=", i, " a=", a) }
+func caseH() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = 1, pause(); return fmt.Sprint("H a=", a, " x=", x, " t=", trace) }
+func caseI() string { var x0, x1 int; p := &x0; p, *p = &x1, pause(); return fmt.Sprint("I x0=", x0, " x1=", x1) }
+func caseJ() string {
+	ch := make(chan int)
+	go func() { runtime.Gosched(); ch <- 5 }()
+	j := 0
+	var ok [3]bool
+	j, ok[j] = <-ch
+	return fmt.Sprint("J j=", j, " ok=", ok)
+}
+func caseK() string { trace = 0; a := [3]int{}; a[index()] = pause(); return fmt.Sprint("K a=", a, " t=", trace) }
+func caseL() string { trace = 0; x := 0; m := map[int]int{}; m[key()], x = pair(pause()); return fmt.Sprint("L m9=", m[9], " x=", x, " t=", trace) }
+func caseM() string { trace = 0; a := [3]int{}; a[index()] += pause(); return fmt.Sprint("M a=", a, " t=", trace) }
+func caseN() string { s := []int{0, 0}; old := s; s2 := []int{0, 0}; s, s[0] = s2, pause(); return fmt.Sprint("N old=", old, " s2=", s2) }
+func caseO() string {
+	trace = 0
+	var a [2]int
+	var x int
+	a[combine(first(), suspendIndex())], x = result()
+	return fmt.Sprint("O a=", a, " x=", x, " t=", trace)
+}
+func caseP() string {
+	trace = 0
+	x, y := pairL2(first(), suspendIndex())
+	return fmt.Sprint("P x=", x, " y=", y, " t=", trace)
+}
+func caseQ() string {
+	trace = 0
+	var a [2]int
+	var x int
+	a[getBox().add(first(), suspendIndex())], x = result()
+	return fmt.Sprint("Q a=", a, " x=", x, " t=", trace)
+}
+func caseR() string {
+	trace = 0
+	arr := [2]int{first(), suspendIndex()}
+	s := arr[first() : 1+suspendIndex()]
+	return fmt.Sprint("R len=", len(s), " t=", trace)
+}
+func caseS() string {
+	firstCh := make(chan int, 1)
+	sendSecond = make(chan int, 1)
+	sendDest, trace = firstCh, 0
+	chooseChan() <- sendVal()
+	got := 0
+	if len(firstCh) == 1 {
+		got = <-firstCh
+	}
+	return fmt.Sprint("S got=", got, " l1=", len(firstCh), " l2=", len(sendSecond), " t=", trace)
+}
+func caseT() string {
+	firstCh := make(chan int, 1)
+	sendSecond = make(chan int, 1)
+	sendDest, trace = firstCh, 0
+	select {
+	case chooseChan() <- sendVal():
+	default:
+	}
+	got := 0
+	if len(firstCh) == 1 {
+		got = <-firstCh
+	}
+	return fmt.Sprint("T got=", got, " l1=", len(firstCh), " l2=", len(sendSecond), " t=", trace)
+}
+func caseU() string {
+	ch := make(chan int, 1)
+	ch <- 5
+	j := 0
+	var ok [3]bool
+	select {
+	case j, ok[j] = <-ch:
+	}
+	return fmt.Sprint("U j=", j, " ok=", ok)
+}
+func caseV() string {
+	s := []int{99}
+	v := -1
+	for s[0], v = range s {
+		runtime.Gosched()
+		break
+	}
+	return fmt.Sprint("V s0=", s[0], " v=", v)
+}
+func caseW() string {
+	m := map[int]int{7: 99}
+	v := -1
+	for m[7], v = range m {
+		runtime.Gosched()
+		break
+	}
+	return fmt.Sprint("W m7=", m[7], " v=", v)
+}
+
+func main() {
+	for _, p := range []int{1, 2, 4} {
+		runtime.GOMAXPROCS(p)
+		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN, caseO, caseP, caseQ, caseR, caseS, caseT, caseU, caseV, caseW} {
+			fmt.Println(f())
+		}
+	}
+}
+`
+
+const multiAssignWant = `A i=1 a=[7 0 0] t=2
+B a=[1 0 0] x=7 t=12
+C i=1 a=[7 0 0]
+D a=[1 0 0] x=7 t=12
+E i=1 a=[7 0 0] t=2
+F a=[1 0 0] x=7 t=12
+G i=1 a=[7 0 0]
+H a=[1 0 0] x=7 t=12
+I x0=7 x1=0
+J j=5 ok=[true false false]
+K a=[7 0 0] t=12
+L m9=1 x=7 t=32
+M a=[7 0 0] t=12
+N old=[7 0] s2=[0 0]
+O a=[7 0] x=8 t=123
+P x=7 y=8 t=123
+Q a=[7 0] x=8 t=4123
+R len=1 t=1212
+S got=7 l1=0 l2=0 t=12
+T got=7 l1=0 l2=0 t=12
+U j=5 ok=[true false false]
+V s0=0 v=99
+W m7=7 v=99`
+
+func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(multiAssignProgram), 0644); err != nil {
+		t.Fatal(err)
+	}
+	goBin := testenv.GoToolPath(t)
+	want := strings.Repeat(multiAssignWant+"\n", 3)
+
+	caseFuncs := []string{"caseA", "caseB", "caseC", "caseD", "caseE", "caseF", "caseG",
+		"caseH", "caseI", "caseJ", "caseK", "caseL", "caseM", "caseN", "caseO", "caseP", "caseQ", "caseR",
+		"caseS", "caseT", "caseU", "caseV", "caseW",
+		"pause", "pairL", "suspendIndex", "result", "pairL2", "sendVal"}
+
+	// inlined lists callees that must be inlined at the call sites under test.
+	// Under -d=coro=4, AnalyzePreserve keeps suspending callees such as pairS
+	// out of line so they are awaited; pair (non-suspending, with a suspending
+	// argument) is inlined and exercises the inlined OAS2FUNC path.
+	runMode := func(name, goexp, gcflags string, inlined []string) {
+		t.Run(name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+name)
+			args := []string{"build"}
+			if gcflags != "" {
+				args = append(args, "-gcflags="+gcflags)
+			}
+			args = append(args, "-o", bin, src)
+			cmd := exec.Command(goBin, args...)
+			cmd.Env = append(os.Environ(), "GOEXPERIMENT="+goexp)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			log := strings.ReplaceAll(string(out), "\r\n", "\n")
+			if goexp == "coro" {
+				// Every function under test must actually be converted.
+				for _, fn := range caseFuncs {
+					if !strings.Contains(log, "coro: func=main."+fn+" effect=may-suspend status=lower") {
+						t.Fatalf("main.%s was not converted to a coroutine state machine:\n%s", fn, log)
+					}
+				}
+			}
+			for _, callee := range inlined {
+				if !strings.Contains(log, "inlining call to "+callee+"\n") {
+					t.Fatalf("expected %s to be inlined:\n%s", callee, log)
+				}
+			}
+			runOut, err := exec.Command(bin).CombinedOutput()
+			if err != nil {
+				t.Fatalf("run failed: %v\n%s", err, runOut)
+			}
+			if got := strings.ReplaceAll(string(runOut), "\r\n", "\n"); got != want {
+				t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", got, want)
+			}
+		})
+	}
+
+	runMode("nocoro_inline", "nocoro", "-m", []string{"pair", "pairS"})
+	runMode("nocoro_noinline", "nocoro", "-l", nil)
+	runMode("coro_inline", "coro", "-m -d=coro=4", []string{"pair"})
+	runMode("coro_noinline", "coro", "-l -d=coro=4", nil)
 }

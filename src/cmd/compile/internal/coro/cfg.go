@@ -44,6 +44,7 @@ type selCaseCFG struct {
 	dst     ir.Node  // for recv: LHS to assign received value (may be nil/blank)
 	okDst   ir.Node  // for recv: LHS for comma-ok bool (may be nil/blank)
 	elemTmp *ir.Name // pinned frame temp for send/recv element address
+	okTmp   *ir.Name // pinned frame temp for select recv comma-ok result
 	bodyBB  *basicBlock
 }
 
@@ -112,15 +113,16 @@ type basicBlock struct {
 }
 
 type funcCFG struct {
-	plan         *Plan
-	info         *FuncInfo
-	fn           *ir.Func
-	blocks       []*basicBlock
-	cur          *basicBlock
-	temps        []*ir.Name
-	pinnedLocals map[*ir.Name]bool
-	tempSeq      int
-	resumeSeq    uint32
+	plan          *Plan
+	info          *FuncInfo
+	fn            *ir.Func
+	blocks        []*basicBlock
+	cur           *basicBlock
+	temps         []*ir.Name
+	pinnedLocals  map[*ir.Name]bool
+	internalTemps map[*ir.Name]bool
+	tempSeq       int
+	resumeSeq     uint32
 
 	// Labels and loop/switch break/continue targets.
 	labels        map[*types.Sym]*basicBlock
@@ -164,6 +166,7 @@ func buildCFG(plan *Plan, info *FuncInfo) *funcCFG {
 		info:          info,
 		fn:            info.Orig,
 		pinnedLocals:  make(map[*ir.Name]bool),
+		internalTemps: make(map[*ir.Name]bool),
 		labels:        make(map[*types.Sym]*basicBlock),
 		labelBreak:    make(map[*types.Sym]*basicBlock),
 		labelContinue: make(map[*types.Sym]*basicBlock),
@@ -515,6 +518,13 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 		g.terminate(blockTerm{kind: termGoto, pos: br.Pos(), target: target})
 		return
 
+	case ir.OTAILCALL:
+		// Lower admitted I/O wrappers as a normal multi-result return.
+		// Tail-branching out of resume would expose the original ABI.
+		call := n.(*ir.TailCallStmt).Call
+		g.lowerStmt(ir.NewReturnStmt(n.Pos(), []ir.Node{call}), nil)
+		return
+
 	case ir.ORETURN:
 		ret := n.(*ir.ReturnStmt)
 		sig := g.fn.Type()
@@ -523,6 +533,17 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			// Evaluate all return expressions before writing to result fields.
 			if len(ret.Results) == 1 && len(results) > 1 {
 				// Multi-value return: `return f()`
+				if ic, ok := ret.Results[0].(*ir.InlinedCallExpr); ok && g.nodeHasSuspend(ic) {
+					g.lowerInit(ic)
+					g.lowerStmts(ic.Body)
+					for i, r := range results {
+						if i < len(ic.ReturnVars) {
+							g.emitAssign(ret.Pos(), g.resultName(ret.Pos(), i, r), g.flattenExpr(ic.ReturnVars[i]))
+						}
+					}
+					g.terminate(blockTerm{kind: termReturn, pos: ret.Pos()})
+					return
+				}
 				call, ok := ret.Results[0].(*ir.CallExpr)
 				if ok && g.isMultiLowerCall(call) {
 					dsts := make([]ir.Node, len(results))
@@ -569,7 +590,12 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 
 	case ir.OSEND:
 		sn := n.(*ir.SendStmt)
-		ch := g.flattenExpr(sn.Chan)
+		var ch ir.Node
+		if g.exprHasSuspend(sn.Value) {
+			ch = g.spillBeforeSuspend(sn.Chan)
+		} else {
+			ch = g.flattenExpr(sn.Chan)
+		}
 		val := g.flattenExpr(sn.Value)
 		g.emitChanSend(sn.Pos(), ch, val)
 		return
@@ -632,11 +658,12 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 	case ir.OAS:
 		as := n.(*ir.AssignStmt)
 		if as.Y != nil && as.Y.Op() == ir.ORECV {
-			ch := g.flattenExpr(as.Y.(*ir.UnaryExpr).X)
+			// Phase 1: LHS operands, then the receive.
 			var dst ir.Node
 			if !ir.IsBlank(as.X) {
-				dst = g.flattenLValue(as.X)
+				dst = g.snapshotLValue(as.X, false)
 			}
+			ch := g.flattenExpr(as.Y.(*ir.UnaryExpr).X)
 			g.emitChanRecv(as.Pos(), ch, dst, nil)
 			return
 		}
@@ -645,14 +672,14 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			if g.isMultiLowerCall(call) {
 				var dst ir.Node
 				if !ir.IsBlank(as.X) {
-					dst = g.flattenLValue(as.X)
+					dst = g.snapshotLValue(as.X, false)
 				}
 				g.lowerMultiCall(as.Pos(), call, []ir.Node{dst})
 				return
 			}
 		}
 		if g.exprHasSuspend(as.X) || g.exprHasSuspend(as.Y) {
-			lhs := g.flattenLValue(as.X)
+			lhs := g.snapshotLValue(as.X, false)
 			rhs := g.flattenExpr(as.Y)
 			g.emitAssign(as.Pos(), lhs, rhs)
 			return
@@ -663,7 +690,7 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 	case ir.OASOP:
 		ao := n.(*ir.AssignOpStmt)
 		if g.exprHasSuspend(ao.X) || g.exprHasSuspend(ao.Y) {
-			lhs := g.flattenLValue(ao.X)
+			lhs := g.snapshotLValue(ao.X, false)
 			rhs := g.flattenExpr(ao.Y)
 			ao2 := ir.NewAssignOpStmt(ao.Pos(), ao.AsOp, lhs, rhs)
 			ao2.IncDec = ao.IncDec
@@ -677,37 +704,102 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 	case ir.OAS2RECV:
 		al := n.(*ir.AssignListStmt)
 		recv := al.Rhs[0].(*ir.UnaryExpr)
+		// Phase 1: LHS operands (in order), then the receive.
+		dsts := g.snapshotLValues(al.Lhs)
 		ch := g.flattenExpr(recv.X)
 		var dst, okDst ir.Node
-		if len(al.Lhs) > 0 && !ir.IsBlank(al.Lhs[0]) {
-			dst = g.flattenLValue(al.Lhs[0])
+		if len(dsts) > 0 {
+			dst = dsts[0]
 		}
-		if len(al.Lhs) > 1 && !ir.IsBlank(al.Lhs[1]) {
-			okDst = g.flattenLValue(al.Lhs[1])
+		if len(dsts) > 1 {
+			okDst = dsts[1]
 		}
 		g.emitChanRecv(al.Pos(), ch, dst, okDst)
 		return
 
+	case ir.OINLCALL:
+		inl := n.(*ir.InlinedCallExpr)
+		// Statement-level OINLCALL discards ReturnVars; flatten its Body into
+		// the CFG so both internal suspensions and frame-resident ReturnVars
+		// are handled cleanly.
+		g.lowerStmts(inl.Body)
+		return
+
 	case ir.OAS2FUNC:
+		// Go assignments run in two phases: (1) evaluate LHS index/indirection
+		// operands and the RHS in the usual order, then (2) perform the writes
+		// left to right. Snapshot every lvalue before lowering the call so a
+		// suspension (or an earlier write such as `i` in `i, a[i] = f()`) cannot
+		// change which location a later LHS designates.
 		al := n.(*ir.AssignListStmt)
-		call, ok := al.Rhs[0].(*ir.CallExpr)
-		if ok && g.isMultiLowerCall(call) {
-			dsts := make([]ir.Node, len(al.Lhs))
-			for i, l := range al.Lhs {
-				if !ir.IsBlank(l) {
-					dsts[i] = g.flattenLValue(l)
+		if ic, ok := al.Rhs[0].(*ir.InlinedCallExpr); ok && g.nodeHasSuspend(ic) {
+			dsts := g.snapshotLValues(al.Lhs)
+			g.lowerInit(ic)
+			g.lowerStmts(ic.Body)
+			// Phase 2: ReturnVars are fresh inliner locals that no lvalue of
+			// this statement can alias, so write them left to right.
+			for i, d := range dsts {
+				if d != nil && i < len(ic.ReturnVars) {
+					g.emitAssign(al.Pos(), d, g.flattenExpr(ic.ReturnVars[i]))
 				}
 			}
+			return
+		}
+		call, ok := al.Rhs[0].(*ir.CallExpr)
+		if ok && g.isMultiLowerCall(call) {
+			dsts := g.snapshotLValues(al.Lhs)
 			g.lowerMultiCall(al.Pos(), call, dsts)
 			return
 		}
 		if g.exprHasSuspend(al.Rhs[0]) {
+			for i, d := range g.snapshotLValues(al.Lhs) {
+				if d != nil {
+					al.Lhs[i] = d
+				}
+			}
 			al.Rhs[0] = g.flattenExpr(al.Rhs[0])
 		}
 		g.emit(al)
 		return
 
-	case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2MAPR:
+	case ir.OAS2DOTTYPE:
+		al := n.(*ir.AssignListStmt)
+		if !g.nodeHasSuspend(al) {
+			g.emit(al)
+			return
+		}
+		for i, d := range g.snapshotLValues(al.Lhs) {
+			if d != nil {
+				al.Lhs[i] = d
+			}
+		}
+		dt := al.Rhs[0].(*ir.TypeAssertExpr)
+		dt.X = g.flattenExpr(dt.X)
+		g.emit(al)
+		return
+
+	case ir.OAS2MAPR:
+		al := n.(*ir.AssignListStmt)
+		if !g.nodeHasSuspend(al) {
+			g.emit(al)
+			return
+		}
+		for i, d := range g.snapshotLValues(al.Lhs) {
+			if d != nil {
+				al.Lhs[i] = d
+			}
+		}
+		idx := al.Rhs[0].(*ir.IndexExpr)
+		if g.exprHasSuspend(idx.Index) {
+			idx.X = g.spillBeforeSuspend(idx.X)
+		} else {
+			idx.X = g.flattenExpr(idx.X)
+		}
+		idx.Index = g.flattenExpr(idx.Index)
+		g.emit(al)
+		return
+
+	case ir.OAS2:
 		al := n.(*ir.AssignListStmt)
 		need := false
 		for _, r := range al.Rhs {
@@ -728,7 +820,9 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			g.emit(al)
 			return
 		}
-		// Evaluate RHS expressions left-to-right into temps, then assign to LHS.
+		// Phase 1: LHS index/indirection operands, then RHS expressions left to
+		// right into temps. Phase 2: write LHS left to right.
+		dsts := g.snapshotLValues(al.Lhs)
 		tmps := make([]ir.Node, len(al.Rhs))
 		for i, r := range al.Rhs {
 			fe := g.flattenExpr(r)
@@ -736,9 +830,9 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			g.emitAssign(al.Pos(), tmp, fe)
 			tmps[i] = tmp
 		}
-		for i, l := range al.Lhs {
-			if !ir.IsBlank(l) && i < len(tmps) {
-				g.emitAssign(al.Pos(), g.flattenLValue(l), tmps[i])
+		for i, d := range dsts {
+			if d != nil && i < len(tmps) {
+				g.emitAssign(al.Pos(), d, tmps[i])
 			}
 		}
 		return
@@ -794,7 +888,17 @@ func (g *funcCFG) resultName(pos src.XPos, idx int, fld *types.Field) *ir.Name {
 }
 
 func (g *funcCFG) emitAssign(pos src.XPos, lhs, rhs ir.Node) {
-	if lhs == nil || ir.IsBlank(lhs) {
+	if lhs == nil {
+		return
+	}
+	if ir.IsBlank(lhs) {
+		// Preserve side effects in `_ = rhs` (e.g. `_ = enc.Encode(suspendingCall())`).
+		if rhs == nil || rhs.Op() == ir.ONAME || rhs.Op() == ir.OLITERAL {
+			return
+		}
+		as := ir.NewAssignStmt(pos, ir.BlankNode, rhs)
+		as.SetTypecheck(1)
+		g.emit(as)
 		return
 	}
 	if rhs.Type() != nil && lhs.Type() != nil && !types.Identical(rhs.Type(), lhs.Type()) {
@@ -904,16 +1008,24 @@ func (g *funcCFG) lowerStandaloneCall(call *ir.CallExpr) bool {
 }
 
 func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node) {
+	g.lowerInit(call)
 	if kind := matchStdlibIO(call); kind != ioNone {
 		sel := call.Fun.(*ir.SelectorExpr)
-		var recv, buf ir.Node
+		var recvNode, bufNode ir.Node
 		if sel.Op() == ir.OMETHEXPR {
-			recv = g.flattenExpr(call.Args[0])
-			buf = g.flattenExpr(call.Args[1])
+			recvNode = call.Args[0]
+			bufNode = call.Args[1]
 		} else {
-			recv = g.flattenExpr(sel.X)
-			buf = g.flattenExpr(call.Args[0])
+			recvNode = sel.X
+			bufNode = call.Args[0]
 		}
+		var recv ir.Node
+		if g.exprHasSuspend(bufNode) {
+			recv = g.spillBeforeSuspend(recvNode)
+		} else {
+			recv = g.flattenExpr(recvNode)
+		}
+		buf := g.flattenExpr(bufNode)
 		g.needIO = true
 		var nDst, errDst ir.Node
 		if len(dsts) > 0 {
@@ -939,7 +1051,12 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 
 	if kind := matchIfaceIO(call); kind != ioNone {
 		sel := call.Fun.(*ir.SelectorExpr)
-		recv := g.flattenExpr(sel.X)
+		var recv ir.Node
+		if g.exprHasSuspend(call.Args[0]) {
+			recv = g.spillBeforeSuspend(sel.X)
+		} else {
+			recv = g.flattenExpr(sel.X)
+		}
 		buf := g.flattenExpr(call.Args[0])
 		g.needIO = true
 		g.needIfaceIO = true
@@ -1030,33 +1147,76 @@ func (g *funcCFG) lowerMultiCall(pos src.XPos, call *ir.CallExpr, dsts []ir.Node
 		g.needAwaitChild = true
 		g.needDynAwait = true
 		var dynRecv, dynFun ir.Node
+		var dynArgs []ir.Node
+		var rawArgs []ir.Node
+		if call.Op() == ir.OCALLFUNC && isCrossPkgMethExprCall(call) {
+			rawArgs = call.Args[1:]
+		} else {
+			rawArgs = call.Args
+		}
+		lastSusp := g.lastSuspendingIndex(rawArgs)
 		switch call.Op() {
 		case ir.OCALLINTER:
 			sel := call.Fun.(*ir.SelectorExpr)
-			dynRecv = g.flattenExpr(sel.X)
+			if lastSusp >= 0 {
+				dynRecv = g.spillBeforeSuspend(sel.X)
+			} else {
+				dynRecv = g.flattenExpr(sel.X)
+			}
 		case ir.OCALLMETH:
 			sel := call.Fun.(*ir.SelectorExpr)
-			recv := g.flattenExpr(sel.X)
-			if sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil {
-				wantT := sel.Selection.Type.Recv().Type
-				if wantT.IsPtr() && !recv.Type().IsPtr() {
-					if nm, ok := recv.(*ir.Name); ok && nm.Canonical().Class == ir.PAUTO && nm.Canonical().Curfn == g.fn {
-						g.pinnedLocals[nm.Canonical()] = true
+			var recv ir.Node
+			needAddr := sel.Selection != nil && sel.Selection.Type != nil &&
+				sel.Selection.Type.Recv() != nil && sel.Selection.Type.Recv().Type.IsPtr() &&
+				!sel.X.Type().IsPtr()
+			if needAddr {
+				recv = g.snapshotLValue(sel.X, false)
+				if nm, ok := recv.(*ir.Name); ok && nm.Canonical().Class == ir.PAUTO && nm.Canonical().Curfn == g.fn {
+					g.pinnedLocals[nm.Canonical()] = true
+				}
+				recv = typecheck.NodAddrAt(pos, recv)
+				if lastSusp >= 0 {
+					recv = g.spillBeforeSuspend(recv)
+				}
+			} else {
+				if lastSusp >= 0 {
+					recv = g.spillBeforeSuspend(sel.X)
+				} else {
+					recv = g.flattenExpr(sel.X)
+				}
+				if sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil {
+					wantT := sel.Selection.Type.Recv().Type
+					if !wantT.IsPtr() && recv.Type().IsPtr() {
+						recv = typecheck.Expr(ir.NewStarExpr(pos, recv))
+						if lastSusp >= 0 {
+							recv = g.spillBeforeSuspend(recv)
+						}
 					}
-					recv = typecheck.NodAddrAt(pos, recv)
-				} else if !wantT.IsPtr() && recv.Type().IsPtr() {
-					recv = typecheck.Expr(ir.NewStarExpr(pos, recv))
 				}
 			}
 			dynRecv = recv
 		case ir.OCALLFUNC:
-			if _, isStatic := call.Fun.(*ir.Name); !isStatic {
-				dynFun = g.flattenExpr(call.Fun)
+			if isCrossPkgMethExprCall(call) {
+				if lastSusp >= 0 {
+					dynRecv = g.spillBeforeSuspend(call.Args[0])
+				} else {
+					dynRecv = g.flattenExpr(call.Args[0])
+				}
+			} else if !isStaticFuncName(call.Fun) {
+				if lastSusp >= 0 {
+					dynFun = g.spillBeforeSuspend(call.Fun)
+				} else {
+					dynFun = g.flattenExpr(call.Fun)
+				}
 			}
 		}
-		dynArgs := make([]ir.Node, len(call.Args))
-		for i, a := range call.Args {
-			dynArgs[i] = g.flattenExpr(a)
+		dynArgs = make([]ir.Node, len(rawArgs))
+		for i, a := range rawArgs {
+			if i < lastSusp {
+				dynArgs[i] = g.spillBeforeSuspend(a)
+			} else {
+				dynArgs[i] = g.flattenExpr(a)
+			}
 		}
 		sig := call.Fun.Type()
 		resFields := sig.Results()
@@ -1103,11 +1263,20 @@ func (g *funcCFG) collectCalleeArgs(call *ir.CallExpr, callee *ir.Func) []ir.Nod
 		}
 	}
 	// If method call (ODOTMETH), pass receiver next.
+	lastSusp := g.lastSuspendingIndex(call.Args)
 	if sel, ok := call.Fun.(*ir.SelectorExpr); ok && sel.Op() == ir.ODOTMETH {
-		args = append(args, g.flattenExpr(sel.X))
+		if lastSusp >= 0 {
+			args = append(args, g.spillBeforeSuspend(sel.X))
+		} else {
+			args = append(args, g.flattenExpr(sel.X))
+		}
 	}
-	for _, a := range call.Args {
-		args = append(args, g.flattenExpr(a))
+	for i, a := range call.Args {
+		if i < lastSusp {
+			args = append(args, g.spillBeforeSuspend(a))
+		} else {
+			args = append(args, g.flattenExpr(a))
+		}
 	}
 	return args
 }
@@ -1184,14 +1353,19 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 
 		g.cur = condBB
 		okTmp := g.newTemp(pos, types.Types[types.TBOOL], false)
+		var valTmp *ir.Name
 		var valDst ir.Node
 		if rn.Key != nil && !ir.IsBlank(rn.Key) {
-			valDst = rn.Key
+			valTmp = g.newTemp(pos, xt.Elem(), false)
+			valDst = valTmp
 		}
 		g.emitChanRecv(pos, chTmp, valDst, okTmp)
 		g.terminate(blockTerm{kind: termBranch, pos: pos, cond: okTmp, thenBB: bodyBB, elseBB: afterBB})
 
 		g.cur = bodyBB
+		if valTmp != nil {
+			g.emitAssign(pos, g.snapshotLValue(rn.Key, false), valTmp)
+		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
 			g.terminate(blockTerm{kind: termGoto, pos: pos, target: postBB})
@@ -1214,12 +1388,18 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.terminate(blockTerm{kind: termBranch, pos: pos, cond: cond, thenBB: bodyBB, elseBB: afterBB})
 
 		g.cur = bodyBB
-		if rn.Key != nil && !ir.IsBlank(rn.Key) {
-			g.emitAssign(pos, rn.Key, idxTmp)
-		}
-		if rn.Value != nil && !ir.IsBlank(rn.Value) {
+		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		var elemTmp *ir.Name
+		if dsts[1] != nil {
 			elem := typecheck.Expr(ir.NewIndexExpr(pos, seqTmp, idxTmp))
-			g.emitAssign(pos, rn.Value, elem)
+			elemTmp = g.newTemp(pos, elem.Type(), false)
+			g.emitAssign(pos, elemTmp, elem)
+		}
+		if dsts[0] != nil {
+			g.emitAssign(pos, dsts[0], idxTmp)
+		}
+		if dsts[1] != nil {
+			g.emitAssign(pos, dsts[1], elemTmp)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1293,11 +1473,12 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.terminate(blockTerm{kind: termGoto, pos: pos, target: runBodyBB})
 
 		g.cur = runBodyBB
-		if rn.Key != nil && !ir.IsBlank(rn.Key) {
-			g.emitAssign(pos, rn.Key, idxTmp)
+		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		if dsts[0] != nil {
+			g.emitAssign(pos, dsts[0], idxTmp)
 		}
-		if rn.Value != nil && !ir.IsBlank(rn.Value) {
-			g.emitAssign(pos, rn.Value, runeTmp)
+		if dsts[1] != nil {
+			g.emitAssign(pos, dsts[1], runeTmp)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1313,6 +1494,7 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.emitAssign(pos, mapTmp, xExpr)
 		hiterT := reflectdata.MapIterType()
 		itTmp := g.newTemp(pos, hiterT, true)
+		g.internalTemps[itTmp] = true
 		startFn := typecheck.LookupRuntime("mapIterStart", xt.Key(), xt.Elem(), hiterT)
 		startCall := typecheck.Call(pos, startFn, []ir.Node{
 			reflectdata.TypePtrAt(pos, xt),
@@ -1329,14 +1511,24 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.terminate(blockTerm{kind: termBranch, pos: pos, cond: cond, thenBB: bodyBB, elseBB: afterBB})
 
 		g.cur = bodyBB
-		if rn.Key != nil && !ir.IsBlank(rn.Key) {
+		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		var keyTmp, valTmp *ir.Name
+		if dsts[0] != nil {
 			kptr := typecheck.ConvNop(keyField, types.NewPtr(xt.Key()))
-			g.emitAssign(pos, rn.Key, typecheck.Expr(ir.NewStarExpr(pos, kptr)))
+			keyTmp = g.newTemp(pos, xt.Key(), false)
+			g.emitAssign(pos, keyTmp, typecheck.Expr(ir.NewStarExpr(pos, kptr)))
 		}
-		if rn.Value != nil && !ir.IsBlank(rn.Value) {
+		if dsts[1] != nil {
 			elemField := typecheck.Expr(ir.NewSelectorExpr(pos, ir.OXDOT, itTmp, hiterT.Field(1).Sym))
 			vptr := typecheck.ConvNop(elemField, types.NewPtr(xt.Elem()))
-			g.emitAssign(pos, rn.Value, typecheck.Expr(ir.NewStarExpr(pos, vptr)))
+			valTmp = g.newTemp(pos, xt.Elem(), false)
+			g.emitAssign(pos, valTmp, typecheck.Expr(ir.NewStarExpr(pos, vptr)))
+		}
+		if dsts[0] != nil {
+			g.emitAssign(pos, dsts[0], keyTmp)
+		}
+		if dsts[1] != nil {
+			g.emitAssign(pos, dsts[1], valTmp)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1504,10 +1696,13 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 		g.lowerInit(cc.Comm)
 		switch comm := cc.Comm.(type) {
 		case *ir.SendStmt:
+			// Evaluate and save the channel expression before lowering the
+			// send value so any suspension or side effect in comm.Value cannot
+			// reorder or alter the target channel.
 			ch := g.flattenExpr(comm.Chan)
-			val := g.flattenExpr(comm.Value)
 			chTmp := g.newTemp(comm.Pos(), ch.Type(), false)
 			g.emitAssign(comm.Pos(), chTmp, ch)
+			val := g.flattenExpr(comm.Value)
 			elemTmp := g.newTemp(comm.Pos(), ch.Type().Elem(), true)
 			g.emitAssign(comm.Pos(), elemTmp, val)
 			sends = append(sends, selCaseCFG{
@@ -1551,13 +1746,14 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 			chTmp := g.newTemp(comm.Pos(), ch.Type(), false)
 			g.emitAssign(comm.Pos(), chTmp, ch)
 			var dst, okDst ir.Node
-			var elemTmp *ir.Name
+			var elemTmp, okTmp *ir.Name
 			if len(comm.Lhs) > 0 && !ir.IsBlank(comm.Lhs[0]) {
 				dst = comm.Lhs[0]
 				elemTmp = g.newTemp(comm.Pos(), ch.Type().Elem(), true)
 			}
 			if len(comm.Lhs) > 1 && !ir.IsBlank(comm.Lhs[1]) {
 				okDst = comm.Lhs[1]
+				okTmp = g.newTemp(comm.Pos(), types.Types[types.TBOOL], true)
 			}
 			recvs = append(recvs, selCaseCFG{
 				isSend:  false,
@@ -1565,6 +1761,7 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 				dst:     dst,
 				okDst:   okDst,
 				elemTmp: elemTmp,
+				okTmp:   okTmp,
 				bodyBB:  g.newBlock(),
 			})
 			recvClauses = append(recvClauses, cc)
@@ -1596,6 +1793,17 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 	// Emit each case body.
 	for i, c := range allCases {
 		g.cur = c.bodyBB
+		if !c.isSend && (c.dst != nil || c.okDst != nil) {
+			// Per Go spec, LHS operands of a select RecvStmt are evaluated
+			// only once that case is selected, left-to-right before writing.
+			dsts := g.snapshotLValues([]ir.Node{c.dst, c.okDst})
+			if dsts[0] != nil && c.elemTmp != nil {
+				g.emitAssign(caseClauses[i].Pos(), dsts[0], c.elemTmp)
+			}
+			if dsts[1] != nil && c.okTmp != nil {
+				g.emitAssign(caseClauses[i].Pos(), dsts[1], c.okTmp)
+			}
+		}
 		g.lowerStmts(caseClauses[i].Body)
 		if g.cur != nil {
 			g.terminate(blockTerm{kind: termGoto, pos: caseClauses[i].Pos(), target: afterBB})
@@ -1609,6 +1817,97 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 		}
 	}
 	g.cur = afterBB
+}
+
+// snapshotLValue performs phase 1 of a Go assignment for lvalue n (see the
+// "Assignment statements" section of the spec): the operands of index
+// expressions and pointer indirections on the left are evaluated now, in the
+// usual order, before the right-hand side. The returned lvalue only refers to
+// temps, constants, and addressable variables, so later RHS evaluation
+// (including suspension) and earlier phase-2 writes of the same statement
+// cannot change which location it designates.
+//
+// When copyNames is false, plain variable operands are left in place and only
+// operands containing calls or receives are spilled; this matches gc's order
+// pass for single-value assignments. Multi-value assignments use
+// copyNames=true so that `i, a[i] = f()` indexes a with the value of i from
+// before the statement.
+func (g *funcCFG) snapshotLValue(n ir.Node, copyNames bool) ir.Node {
+	if n == nil || ir.IsBlank(n) {
+		return n
+	}
+	g.lowerInit(n)
+	switch x := n.(type) {
+	case *ir.Name:
+		return x
+	case *ir.ParenExpr:
+		return g.snapshotLValue(x.X, copyNames)
+	case *ir.IndexExpr:
+		if x.Op() == ir.OINDEX && x.X.Type().IsArray() {
+			x.X = g.snapshotLValue(x.X, copyNames)
+		} else {
+			x.X = g.snapshotOperand(x.X, copyNames)
+		}
+		x.Index = g.snapshotOperand(x.Index, copyNames)
+		return x
+	case *ir.StarExpr:
+		x.X = g.snapshotOperand(x.X, copyNames)
+		return x
+	case *ir.SelectorExpr:
+		if x.Op() == ir.ODOTPTR {
+			x.X = g.snapshotOperand(x.X, copyNames)
+		} else {
+			x.X = g.snapshotLValue(x.X, copyNames)
+		}
+		return x
+	}
+	return g.flattenLValue(n)
+}
+
+// snapshotOperand evaluates an lvalue operand (index, map key, slice/map
+// base, or pointer) into a temp. Constants are left in place, and plain
+// variables are left in place unless copyNames is set.
+func (g *funcCFG) snapshotOperand(n ir.Node, copyNames bool) ir.Node {
+	fe := g.flattenExpr(n)
+	if fe == nil {
+		return fe
+	}
+	switch fe.Op() {
+	case ir.OLITERAL, ir.ONIL:
+		return fe
+	case ir.ONAME:
+		if !copyNames {
+			return fe
+		}
+		if nm := fe.(*ir.Name); nm.Class == ir.PFUNC {
+			return fe
+		}
+	default:
+		if !copyNames && !ir.Any(fe, func(m ir.Node) bool {
+			switch m.Op() {
+			case ir.OCALLFUNC, ir.OCALLMETH, ir.OCALLINTER, ir.OINLCALL, ir.ORECV:
+				return true
+			}
+			return false
+		}) {
+			return fe
+		}
+	}
+	tmp := g.newTemp(n.Pos(), fe.Type(), false)
+	g.emitAssign(n.Pos(), tmp, fe)
+	return tmp
+}
+
+// snapshotLValues applies snapshotLValue to each lvalue in order. Blank (or
+// nil) entries are returned as nil.
+func (g *funcCFG) snapshotLValues(lhs []ir.Node) []ir.Node {
+	dsts := make([]ir.Node, len(lhs))
+	for i, l := range lhs {
+		if l != nil && !ir.IsBlank(l) {
+			dsts[i] = g.snapshotLValue(l, true)
+		}
+	}
+	return dsts
 }
 
 func (g *funcCFG) flattenLValue(n ir.Node) ir.Node {
@@ -1630,15 +1929,59 @@ func (g *funcCFG) flattenLValue(n ir.Node) ir.Node {
 	return n
 }
 
+// lastSuspendingIndex returns the highest index in nodes whose expression may
+// suspend, or -1 if none may suspend.
+func (g *funcCFG) lastSuspendingIndex(nodes []ir.Node) int {
+	last := -1
+	for i, n := range nodes {
+		if g.exprHasSuspend(n) {
+			last = i
+		}
+	}
+	return last
+}
+
+// spillBeforeSuspend evaluates n now and stores its value in a temp so that a
+// subsequent suspending subexpression cannot reorder side effects or observe
+// later mutations to variables read by n.
+func (g *funcCFG) spillBeforeSuspend(n ir.Node) ir.Node {
+	fe := g.flattenExpr(n)
+	if fe == nil || fe.Type() == nil || fe.Type().IsUntyped() || fe.Type().IsResults() {
+		return fe
+	}
+	switch fe.Op() {
+	case ir.OLITERAL, ir.ONIL:
+		return fe
+	case ir.ONAME:
+		if nm := fe.(*ir.Name); nm.Class == ir.PFUNC {
+			return fe
+		}
+	}
+	tmp := g.newTemp(n.Pos(), fe.Type(), false)
+	g.emitAssign(n.Pos(), tmp, fe)
+	return tmp
+}
+
 func (g *funcCFG) flattenCallArgs(call *ir.CallExpr) *ir.CallExpr {
 	g.lowerInit(call)
-	if sel, ok := call.Fun.(*ir.SelectorExpr); ok && g.exprHasSuspend(sel.X) {
-		sel.X = g.flattenExpr(sel.X)
-	} else if g.exprHasSuspend(call.Fun) {
-		call.Fun = g.flattenExpr(call.Fun)
+	lastSusp := g.lastSuspendingIndex(call.Args)
+	if sel, ok := call.Fun.(*ir.SelectorExpr); ok && (sel.Op() == ir.ODOTMETH || sel.Op() == ir.ODOTINTER) {
+		if lastSusp >= 0 {
+			sel.X = g.spillBeforeSuspend(sel.X)
+		} else if g.exprHasSuspend(sel.X) {
+			sel.X = g.flattenExpr(sel.X)
+		}
+	} else if call.Fun != nil && call.Fun.Op() != ir.OMETHEXPR && !isStaticFuncName(call.Fun) {
+		if lastSusp >= 0 {
+			call.Fun = g.spillBeforeSuspend(call.Fun)
+		} else if g.exprHasSuspend(call.Fun) {
+			call.Fun = g.flattenExpr(call.Fun)
+		}
 	}
 	for i, a := range call.Args {
-		if g.exprHasSuspend(a) {
+		if i < lastSusp {
+			call.Args[i] = g.spillBeforeSuspend(a)
+		} else if g.exprHasSuspend(a) {
 			call.Args[i] = g.flattenExpr(a)
 		}
 	}
@@ -1685,14 +2028,32 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 		return res
 
 	case *ir.BinaryExpr:
-		lx := g.flattenExpr(x.X)
 		if g.exprHasSuspend(x.Y) {
-			lt := g.newTemp(pos, lx.Type(), false)
-			g.emitAssign(pos, lt, lx)
-			lx = lt
+			x.X = g.spillBeforeSuspend(x.X)
+		} else {
+			x.X = g.flattenExpr(x.X)
 		}
-		x.X = lx
 		x.Y = g.flattenExpr(x.Y)
+		return x
+
+	case *ir.AddStringExpr:
+		lastSusp := g.lastSuspendingIndex(x.List)
+		for i, e := range x.List {
+			if i < lastSusp {
+				x.List[i] = g.spillBeforeSuspend(e)
+			} else if g.exprHasSuspend(e) {
+				x.List[i] = g.flattenExpr(e)
+			}
+		}
+		return x
+
+	case *ir.MakeExpr:
+		if g.exprHasSuspend(x.Cap) {
+			x.Len = g.spillBeforeSuspend(x.Len)
+		} else {
+			x.Len = g.flattenExpr(x.Len)
+		}
+		x.Cap = g.flattenExpr(x.Cap)
 		return x
 
 	case *ir.ConvExpr:
@@ -1704,31 +2065,69 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 		return x
 
 	case *ir.IndexExpr:
-		lx := g.flattenExpr(x.X)
 		if g.exprHasSuspend(x.Index) {
-			lt := g.newTemp(pos, lx.Type(), false)
-			g.emitAssign(pos, lt, lx)
-			lx = lt
+			x.X = g.spillBeforeSuspend(x.X)
+		} else {
+			x.X = g.flattenExpr(x.X)
 		}
-		x.X = lx
 		x.Index = g.flattenExpr(x.Index)
 		return x
 
 	case *ir.SliceExpr:
-		x.X = g.flattenExpr(x.X)
-		x.Low = g.flattenExpr(x.Low)
-		x.High = g.flattenExpr(x.High)
+		lowSusp := g.exprHasSuspend(x.Low)
+		highSusp := g.exprHasSuspend(x.High)
+		maxSusp := g.exprHasSuspend(x.Max)
+		if lowSusp || highSusp || maxSusp {
+			if x.X.Type() != nil && x.X.Type().IsArray() {
+				// Preserve addressability of sliced arrays while evaluating any
+				// calls in nested index/pointer operands before later bounds.
+				x.X = g.snapshotLValue(x.X, false)
+			} else {
+				x.X = g.spillBeforeSuspend(x.X)
+			}
+		} else {
+			x.X = g.flattenExpr(x.X)
+		}
+		if x.Low != nil {
+			if highSusp || maxSusp {
+				x.Low = g.spillBeforeSuspend(x.Low)
+			} else {
+				x.Low = g.flattenExpr(x.Low)
+			}
+		}
+		if x.High != nil {
+			if maxSusp {
+				x.High = g.spillBeforeSuspend(x.High)
+			} else {
+				x.High = g.flattenExpr(x.High)
+			}
+		}
 		x.Max = g.flattenExpr(x.Max)
 		return x
 
 	case *ir.CompLitExpr:
+		lastSusp := g.lastSuspendingIndex(x.List)
 		for i, e := range x.List {
 			if kv, ok := e.(*ir.KeyExpr); ok {
-				kv.Key = g.flattenExpr(kv.Key)
-				kv.Value = g.flattenExpr(kv.Value)
+				if i < lastSusp || g.exprHasSuspend(kv.Value) {
+					kv.Key = g.spillBeforeSuspend(kv.Key)
+				} else {
+					kv.Key = g.flattenExpr(kv.Key)
+				}
+				if i < lastSusp {
+					kv.Value = g.spillBeforeSuspend(kv.Value)
+				} else {
+					kv.Value = g.flattenExpr(kv.Value)
+				}
 			} else if sv, ok := e.(*ir.StructKeyExpr); ok {
-				sv.Value = g.flattenExpr(sv.Value)
-			} else {
+				if i < lastSusp {
+					sv.Value = g.spillBeforeSuspend(sv.Value)
+				} else {
+					sv.Value = g.flattenExpr(sv.Value)
+				}
+			} else if i < lastSusp {
+				x.List[i] = g.spillBeforeSuspend(e)
+			} else if g.exprHasSuspend(e) {
 				x.List[i] = g.flattenExpr(e)
 			}
 		}
@@ -1746,11 +2145,18 @@ func (g *funcCFG) flattenExpr(n ir.Node) ir.Node {
 		return g.flattenExpr(x.X)
 
 	case *ir.AddrExpr:
-		x.X = g.flattenLValue(x.X)
+		x.X = g.snapshotLValue(x.X, false)
 		return x
 
 	case *ir.StarExpr:
 		x.X = g.flattenExpr(x.X)
+		return x
+
+	case *ir.InlinedCallExpr:
+		g.lowerStmts(x.Body)
+		if len(x.ReturnVars) == 1 {
+			return g.flattenExpr(x.ReturnVars[0])
+		}
 		return x
 
 	case *ir.TypeAssertExpr:

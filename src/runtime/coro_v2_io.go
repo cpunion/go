@@ -43,6 +43,9 @@ type coroIOState struct {
 	// Channel comma-ok destination.
 	chanOK *bool
 
+	// Parked synchronous coroRunFrame owner *g (0 when unparked or already woken).
+	rootOwner atomic.Uintptr
+
 	// Native timer for coroSleep.
 	sleepTimer *timer
 
@@ -229,7 +232,7 @@ func coroNetpollWake(taskPtr uintptr) *g {
 			break
 		}
 	}
-	if coroSched.activeDriver.Load() >= gomaxprocs {
+	if coroSched.activeDriver.Load()+coroSched.startingDriver.Load() >= gomaxprocs {
 		return nil
 	}
 	return coroPopIdleDriver()
@@ -305,6 +308,26 @@ func coroDrainNetpollOne() *coroTask {
 	return first
 }
 
+//go:nosplit
+func coroRawReadNoSplit(fd int32, p unsafe.Pointer, n int32) int32 {
+	for {
+		r := read(fd, p, n)
+		if r != -_EINTR {
+			return r
+		}
+	}
+}
+
+//go:nosplit
+func coroRawWriteNoSplit(fd int32, p unsafe.Pointer, n int32) int32 {
+	for {
+		r := write(uintptr(fd), p, n)
+		if r != -_EINTR {
+			return r
+		}
+	}
+}
+
 func coroRawRead(fd int32, buf []byte) int32 {
 	if len(buf) == 0 {
 		return 0
@@ -313,13 +336,9 @@ func coroRawRead(fd int32, buf []byte) int32 {
 	if n > coroMaxRW {
 		n = coroMaxRW
 	}
-	for {
-		r := read(fd, unsafe.Pointer(&buf[0]), int32(n))
-		if r != -_EINTR {
-			KeepAlive(buf)
-			return r
-		}
-	}
+	r := coroRawReadNoSplit(fd, unsafe.Pointer(&buf[0]), int32(n))
+	KeepAlive(buf)
+	return r
 }
 
 func coroRawWrite(fd int32, buf []byte) int32 {
@@ -331,13 +350,9 @@ func coroRawWrite(fd int32, buf []byte) int32 {
 	if n > 0 {
 		p = unsafe.Pointer(&buf[0])
 	}
-	for {
-		r := write(uintptr(fd), p, int32(n))
-		if r != -_EINTR {
-			KeepAlive(buf)
-			return r
-		}
-	}
+	r := coroRawWriteNoSplit(fd, p, int32(n))
+	KeepAlive(buf)
+	return r
 }
 
 func coroPrepareRecycleIO(task *coroTask) {
@@ -356,6 +371,7 @@ func coroPrepareRecycleIO(task *coroTask) {
 		io.readyNext = 0
 		io.written = 0
 		io.deferredWaiter = false
+		io.rootOwner.Store(0)
 		return
 	}
 	*io = coroIOState{}
@@ -736,10 +752,19 @@ func coroBlockWorkerLoop(wake chan struct{}) {
 
 //go:linkname poll_runtime_coroFileRead internal/poll.runtime_coroFileRead
 func poll_runtime_coroFileRead(ctx unsafe.Pointer, fd int, p []byte) (int, uintptr) {
-	// Ordinary blocking syscall on caller G (managed-coro runs on real Go stack).
+	if len(p) == 0 {
+		return 0, 0
+	}
+	n := len(p)
+	if n > coroMaxRW {
+		n = coroMaxRW
+	}
+	ptr := unsafe.Pointer(&p[0])
+	// Ordinary blocking syscall on caller G (nosplit between entersyscall/exitsyscall).
 	entersyscall()
-	r := coroRawRead(int32(fd), p)
+	r := coroRawReadNoSplit(int32(fd), ptr, int32(n))
 	exitsyscall()
+	KeepAlive(p)
 	if r < 0 {
 		return -1, uintptr(-r)
 	}
@@ -750,9 +775,19 @@ func poll_runtime_coroFileRead(ctx unsafe.Pointer, fd int, p []byte) (int, uintp
 func poll_runtime_coroFileWrite(ctx unsafe.Pointer, fd int, p []byte) (int, uintptr) {
 	written := 0
 	for {
+		rem := p[written:]
+		var ptr unsafe.Pointer
+		n := len(rem)
+		if n > coroMaxRW {
+			n = coroMaxRW
+		}
+		if n > 0 {
+			ptr = unsafe.Pointer(&rem[0])
+		}
 		entersyscall()
-		r := coroRawWrite(int32(fd), p[written:])
+		r := coroRawWriteNoSplit(int32(fd), ptr, int32(n))
 		exitsyscall()
+		KeepAlive(p)
 		if r < 0 {
 			return written, uintptr(-r)
 		}
