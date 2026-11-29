@@ -626,7 +626,51 @@ func spawnByRefAfterReturn(v int, gate chan struct{}, out chan int) {
 	}()
 }
 
+// Regression for suspending defer capturing named return (PPARAMOUT),
+// short-decl reassignment (n, err := ...), and sibling-closure mutations.
+//go:noinline
+func namedReturnSuspendingDefer(fail bool, observed *error) (_ int, err error) {
+	defer func() {
+		runtime.Gosched()
+		*observed = err
+	}()
+	runtime.Gosched()
+	if fail {
+		return 0, fmt.Errorf("named-ret-err")
+	}
+	return 7, nil
+}
+
+//go:noinline
+func shortDeclReassignDefer(observed *error) error {
+	var err error
+	defer func() {
+		runtime.Gosched()
+		*observed = err
+	}()
+	n, err := func() (int, error) {
+		runtime.Gosched()
+		return 1, fmt.Errorf("short-decl-err")
+	}()
+	_ = n
+	return err
+}
+
+func testNamedReturnAndReassignDeferCapture() {
+	var obs1 error
+	_, err1 := namedReturnSuspendingDefer(true, &obs1)
+	if err1 == nil || obs1 == nil || obs1.Error() != "named-ret-err" {
+		panic(fmt.Sprintf("namedReturnSuspendingDefer: err=%v obs=%v", err1, obs1))
+	}
+	var obs2 error
+	err2 := shortDeclReassignDefer(&obs2)
+	if err2 == nil || obs2 == nil || obs2.Error() != "short-decl-err" {
+		panic(fmt.Sprintf("shortDeclReassignDefer: err=%v obs=%v", err2, obs2))
+	}
+}
+
 func testEscapingFrameAddrs() {
+	testNamedReturnAndReassignDeferCapture()
 	ptrs := make([]*int, 64)
 	slices := make([][]byte, 64)
 	for i := range ptrs {
@@ -853,6 +897,7 @@ func (w *Worker) Ping(ch chan int) (int, bool) {
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"corotest/sub"
 	"fmt"
 	"io"
@@ -950,10 +995,64 @@ func testHTTPKeepAlive() {
 	client.CloseIdleConnections()
 }
 
+// Regression for MaxConnsPerHost connection cleanup under cancellation
+// (exercises net/http.(*Transport).getConn's suspending defer reading named return err).
+func testHTTPMaxConnsCancel() {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("slow") == "1" {
+			select {
+			case <-time.After(10 * time.Millisecond):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("ok"))
+	}))
+	defer srv.Close()
+
+	tr := &http.Transport{
+		MaxIdleConns:        8,
+		MaxIdleConnsPerHost: 8,
+		MaxConnsPerHost:     8,
+		DisableCompression:  true,
+	}
+	client := &http.Client{Transport: tr}
+
+	var wg sync.WaitGroup
+	for w := 0; w < 12; w++ {
+		wg.Add(1)
+		go func(wid int) {
+			defer wg.Done()
+			for i := 0; i < 40; i++ {
+				ctx := context.Background()
+				var cancel context.CancelFunc
+				u := srv.URL
+				if (wid+i)%2 == 0 {
+					u = srv.URL + "?slow=1"
+					ctx, cancel = context.WithTimeout(ctx, time.Duration(1+(i%3))*time.Millisecond)
+				}
+				req, _ := http.NewRequestWithContext(ctx, "GET", u, nil)
+				resp, err := client.Do(req)
+				if err == nil {
+					_, _ = io.Copy(io.Discard, resp.Body)
+					resp.Body.Close()
+				}
+				if cancel != nil {
+					cancel()
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	tr.CloseIdleConnections()
+}
+
 func main() {
 	testCrossPkgMethod()
 	testGzipRoundTrip()
 	testHTTPKeepAlive()
+	testHTTPMaxConnsCancel()
 	fmt.Printf("HTTP_GZIP_OK P=%d\n", runtime.GOMAXPROCS(0))
 }
 `

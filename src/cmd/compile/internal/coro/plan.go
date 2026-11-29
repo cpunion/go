@@ -896,72 +896,159 @@ func staticLocalCallee(call *ir.CallExpr, inPkg map[*ir.Func]bool) *ir.Func {
 func computeCaptureByRef(clo *ir.Func) []bool {
 	res := make([]bool, len(clo.ClosureVars))
 	writtenOrAddr := make(map[*ir.Name]bool)
-	scanMutations := func(body ir.Nodes) {
+	markMut := func(m map[*ir.Name]bool, n ir.Node) {
+		if base := frameBaseVar(n); base != nil {
+			m[base] = true
+		}
+	}
+	var scanMutations func(body ir.Nodes, m map[*ir.Name]bool, cvMap map[*ir.Name]*ir.Name)
+	scanMutations = func(body ir.Nodes, m map[*ir.Name]bool, cvMap map[*ir.Name]*ir.Name) {
+		resolve := func(n ir.Node) {
+			base := frameBaseVar(n)
+			if base == nil {
+				return
+			}
+			if cvMap != nil {
+				if mapped, ok := cvMap[base]; ok {
+					m[mapped] = true
+				}
+				return
+			}
+			m[base] = true
+		}
 		ir.VisitList(body, func(n ir.Node) {
 			switch n.Op() {
 			case ir.OADDR:
-				if nm, ok := n.(*ir.AddrExpr).X.(*ir.Name); ok {
-					writtenOrAddr[nm.Canonical()] = true
+				resolve(n.(*ir.AddrExpr).X)
+			case ir.OSLICE, ir.OSLICE3, ir.OSLICEARR, ir.OSLICE3ARR:
+				se := n.(*ir.SliceExpr)
+				if se.X != nil && se.X.Type() != nil && se.X.Type().IsArray() {
+					resolve(se.X)
 				}
 			case ir.OAS:
-				if nm, ok := n.(*ir.AssignStmt).X.(*ir.Name); ok {
-					writtenOrAddr[nm.Canonical()] = true
-				}
+				resolve(n.(*ir.AssignStmt).X)
 			case ir.OASOP:
-				if nm, ok := n.(*ir.AssignOpStmt).X.(*ir.Name); ok {
-					writtenOrAddr[nm.Canonical()] = true
-				}
+				resolve(n.(*ir.AssignOpStmt).X)
 			case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
 				for _, lhs := range n.(*ir.AssignListStmt).Lhs {
-					if nm, ok := lhs.(*ir.Name); ok {
-						writtenOrAddr[nm.Canonical()] = true
+					resolve(lhs)
+				}
+			case ir.ORANGE:
+				rn := n.(*ir.RangeStmt)
+				resolve(rn.Key)
+				resolve(rn.Value)
+			case ir.OCLOSURE:
+				ce := n.(*ir.ClosureExpr)
+				if ce.Func != nil {
+					subMap := make(map[*ir.Name]*ir.Name)
+					for _, scv := range ce.Func.ClosureVars {
+						if scv.Outer == nil {
+							continue
+						}
+						oc := scv.Outer.Canonical()
+						if cvMap != nil {
+							if mapped, ok := cvMap[oc]; ok {
+								subMap[scv.Canonical()] = mapped
+							}
+						} else {
+							subMap[scv.Canonical()] = oc
+						}
+					}
+					if len(subMap) > 0 {
+						scanMutations(ce.Func.Body, m, subMap)
 					}
 				}
 			}
 		})
 	}
-	scanMutations(clo.Body)
-	// Also scan enclosing function for mutations/address-taking of captured outer vars.
+	scanMutations(clo.Body, writtenOrAddr, nil)
+
+	// Scan enclosing function (and any sibling closures) for mutations or
+	// address-taking of captured outer variables.
 	outerWritten := make(map[*ir.Name]bool)
 	if clo.ClosureParent != nil {
-		var check func(body ir.Nodes)
-		check = func(body ir.Nodes) {
-			ir.VisitList(body, func(n ir.Node) {
-				switch n.Op() {
-				case ir.OADDR:
-					if nm, ok := n.(*ir.AddrExpr).X.(*ir.Name); ok {
-						outerWritten[nm.Canonical()] = true
+		hasDeclInInit := func(inits ir.Nodes, target *ir.Name) bool {
+			for _, st := range inits {
+				if d, ok := st.(*ir.Decl); ok && d.X != nil && d.X.Canonical() == target {
+					return true
+				}
+			}
+			return false
+		}
+		assignCount := make(map[*ir.Name]int)
+		ir.VisitList(clo.ClosureParent.Body, func(n ir.Node) {
+			switch n.Op() {
+			case ir.OADDR:
+				markMut(outerWritten, n.(*ir.AddrExpr).X)
+			case ir.OSLICE, ir.OSLICE3, ir.OSLICEARR, ir.OSLICE3ARR:
+				se := n.(*ir.SliceExpr)
+				if se.X != nil && se.X.Type() != nil && se.X.Type().IsArray() {
+					markMut(outerWritten, se.X)
+				}
+			case ir.OAS:
+				as := n.(*ir.AssignStmt)
+				if nm, ok := as.X.(*ir.Name); ok {
+					c := nm.Canonical()
+					assignCount[c]++
+					if !as.Def || !hasDeclInInit(as.Init(), c) || assignCount[c] > 1 {
+						outerWritten[c] = true
 					}
-				case ir.OAS:
-					as := n.(*ir.AssignStmt)
-					// First assignment (declaration init) is fine; track count > 1 or non-Def.
-					if nm, ok := as.X.(*ir.Name); ok && !as.Def {
-						outerWritten[nm.Canonical()] = true
-					}
-				case ir.OASOP:
-					if nm, ok := n.(*ir.AssignOpStmt).X.(*ir.Name); ok {
-						outerWritten[nm.Canonical()] = true
-					}
-				case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
-					al := n.(*ir.AssignListStmt)
-					if !al.Def {
-						for _, lhs := range al.Lhs {
-							if nm, ok := lhs.(*ir.Name); ok {
-								outerWritten[nm.Canonical()] = true
-							}
+				} else {
+					markMut(outerWritten, as.X)
+				}
+			case ir.OASOP:
+				markMut(outerWritten, n.(*ir.AssignOpStmt).X)
+			case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
+				al := n.(*ir.AssignListStmt)
+				for _, lhs := range al.Lhs {
+					if nm, ok := lhs.(*ir.Name); ok {
+						c := nm.Canonical()
+						assignCount[c]++
+						if !al.Def || !hasDeclInInit(al.Init(), c) || assignCount[c] > 1 {
+							outerWritten[c] = true
 						}
+					} else {
+						markMut(outerWritten, lhs)
 					}
 				}
-			})
-		}
-		check(clo.ClosureParent.Body)
+			case ir.ORANGE:
+				rn := n.(*ir.RangeStmt)
+				for _, lhs := range []ir.Node{rn.Key, rn.Value} {
+					if lhs == nil {
+						continue
+					}
+					if nm, ok := lhs.(*ir.Name); ok {
+						c := nm.Canonical()
+						assignCount[c]++
+						if !rn.Def || !hasDeclInInit(rn.Init(), c) || assignCount[c] > 1 {
+							outerWritten[c] = true
+						}
+					} else {
+						markMut(outerWritten, lhs)
+					}
+				}
+			case ir.OCLOSURE:
+				ce := n.(*ir.ClosureExpr)
+				if ce.Func != nil && ce.Func != clo {
+					subMap := make(map[*ir.Name]*ir.Name)
+					for _, scv := range ce.Func.ClosureVars {
+						if scv.Outer != nil {
+							subMap[scv.Canonical()] = scv.Outer.Canonical()
+						}
+					}
+					if len(subMap) > 0 {
+						scanMutations(ce.Func.Body, outerWritten, subMap)
+					}
+				}
+			}
+		})
 	}
 	for i, cv := range clo.ClosureVars {
 		canon := cv.Canonical()
 		outer := cv.Outer
 		byRef := cv.Addrtaken() || canon.Addrtaken() ||
 			writtenOrAddr[canon] ||
-			(outer != nil && (outer.Addrtaken() || outerWritten[outer.Canonical()])) ||
+			(outer != nil && (outer.Canonical().Class == ir.PPARAMOUT || outer.Addrtaken() || outerWritten[outer.Canonical()])) ||
 			cv.Type().Size() > 128
 		res[i] = byRef
 		if byRef && outer != nil {
