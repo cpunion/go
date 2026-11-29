@@ -57,8 +57,10 @@ func coroChanSend(ctx unsafe.Pointer, c *hchan, elem unsafe.Pointer) bool {
 	sg.elem.set(elem)
 	sg.c.set(c)
 	sg.isSelect = false
+	sg.ticket = 1 // non-select send waiter
 	sg.waitlink = nil
 	sg.releasetime = 0
+	task.semaTicket.Store(0)
 	task.flags |= coroFlagChanSend
 	task.state.Store(coroStateWaiting)
 	if raceenabled {
@@ -129,6 +131,7 @@ func coroChanRecv(ctx unsafe.Pointer, c *hchan, elem unsafe.Pointer, ok *bool) b
 	sg.elem.set(elem)
 	sg.c.set(c)
 	sg.isSelect = false
+	sg.ticket = 0 // non-select recv waiter without comma-ok
 	sg.waitlink = nil
 	sg.releasetime = 0
 	// Stash ok pointer in ioState only when caller asks for comma-ok; otherwise
@@ -136,8 +139,8 @@ func coroChanRecv(ctx unsafe.Pointer, c *hchan, elem unsafe.Pointer, ok *bool) b
 	if ok != nil {
 		io := task.ensureIOState()
 		io.chanOK = ok
+		sg.ticket = 2 // non-select recv waiter with comma-ok
 	}
-	task.flags &^= coroFlagChanSend
 	task.state.Store(coroStateWaiting)
 	if raceenabled {
 		racereleasemerge(unsafe.Pointer(task))
@@ -151,6 +154,7 @@ func coroChanRecv(ctx unsafe.Pointer, c *hchan, elem unsafe.Pointer, ok *bool) b
 }
 
 // coroChanWake is called from chan.go send()/recv() after unlocking c.lock.
+// It must NEVER read or mutate task.flags (owned exclusively by the active driver).
 func coroChanWake(sg *sudog, ok bool) {
 	task := sg.coro
 	if task == nil {
@@ -164,23 +168,31 @@ func coroChanWake(sg *sudog, ok bool) {
 		unblockTimerChan(c)
 	}
 	if sg.isSelect {
-		// Record winning case & winner sudog; defer full select unlock/release to coroSelectFinish.
+		// Record winning case & winner sudog; coroFlagSelectPending was already
+		// set by coroSelect on the active driver before unlocking channels.
 		io := task.ioState
 		io.selectWinner = sg
 		io.selectCase = int(sg.ticket)
 		io.selectOK = ok
-		task.flags |= coroFlagSelectPending
+		if raceenabled {
+			racereleasemerge(unsafe.Pointer(task))
+		}
 		coroReady(task)
 		return
 	}
-	sendPanic := task.flags&coroFlagChanSend != 0 && !ok
-	task.flags &^= coroFlagChanSend
-	if !sendPanic && task.ioState != nil && task.ioState.chanOK != nil {
-		*task.ioState.chanOK = ok
-		task.ioState.chanOK = nil
+	ticket := sg.ticket
+	if ticket == 1 {
+		if !ok {
+			task.semaTicket.Store(1)
+		}
+	} else if ticket == 2 {
+		if io := task.ioState; io != nil && io.chanOK != nil {
+			*io.chanOK = ok
+			io.chanOK = nil
+		}
 	}
-	if sendPanic {
-		coroPanic(unsafe.Pointer(task), plainError("send on closed channel"))
+	if raceenabled {
+		racereleasemerge(unsafe.Pointer(task))
 	}
 	// Clear and release sg back to Go's per-P sudogcache.
 	sg.coro = nil
@@ -191,11 +203,13 @@ func coroChanWake(sg *sudog, ok bool) {
 	sg.prev = nil
 	sg.waitlink = nil
 	sg.isSelect = false
+	sg.ticket = 0
 	releaseSudog(sg)
 	coroReady(task)
 }
 
 // coroChanCloseWake wakes a linked list of coroutine sudogs dequeued by closechan.
+// It must NEVER read or mutate task.flags (owned exclusively by the active driver).
 func coroChanCloseWake(head *sudog) {
 	var readyHead, readyTail *coroTask
 	var readyN int32
@@ -212,11 +226,14 @@ func coroChanCloseWake(head *sudog) {
 			raceacquire(unsafe.Pointer(task))
 		}
 		if sg.isSelect {
+			// coroFlagSelectPending was already set by coroSelect on the active driver.
 			io := task.ioState
 			io.selectWinner = sg
 			io.selectCase = int(sg.ticket)
 			io.selectOK = false
-			task.flags |= coroFlagSelectPending
+			if raceenabled {
+				racereleasemerge(unsafe.Pointer(task))
+			}
 			coroReady(task)
 			sg = next
 			continue
@@ -225,12 +242,17 @@ func coroChanCloseWake(head *sudog) {
 		if c != nil && c.timer != nil {
 			unblockTimerChan(c)
 		}
-		if task.flags&coroFlagChanSend != 0 {
-			task.flags &^= coroFlagChanSend
-			coroPanic(unsafe.Pointer(task), plainError("send on closed channel"))
-		} else if task.ioState != nil && task.ioState.chanOK != nil {
-			*task.ioState.chanOK = false
-			task.ioState.chanOK = nil
+		ticket := sg.ticket
+		if ticket == 1 {
+			task.semaTicket.Store(1)
+		} else if ticket == 2 {
+			if io := task.ioState; io != nil && io.chanOK != nil {
+				*io.chanOK = false
+				io.chanOK = nil
+			}
+		}
+		if raceenabled {
+			racereleasemerge(unsafe.Pointer(task))
 		}
 		sg.coro = nil
 		sg.g = nil
@@ -238,6 +260,7 @@ func coroChanCloseWake(head *sudog) {
 		sg.c.set(nil)
 		sg.waitlink = nil
 		sg.isSelect = false
+		sg.ticket = 0
 		releaseSudog(sg)
 
 		// Fast path: batch-collect already-Parked tasks for a single coroEnqueueBatch!
@@ -441,6 +464,7 @@ func coroSelect(ctx unsafe.Pointer, cas0 *scase, nsends, nrecvs int, block bool,
 	io.selectOKOut = ok
 	io.selectWinner = nil
 	task.selectDone.Store(0)
+	task.flags |= coroFlagSelectPending
 	task.state.Store(coroStateWaiting)
 	if raceenabled {
 		racereleasemerge(unsafe.Pointer(task))
@@ -513,6 +537,7 @@ func coroSelectFinish(task *coroTask) bool {
 		sg.coro = nil
 		sg.g = nil
 		sg.isSelect = false
+		sg.ticket = 0
 		sg.elem.set(nil)
 		sg.c.set(nil)
 		sg.waitlink = nil

@@ -1697,14 +1697,23 @@ func coroRootStepLoop(root *coroTask, task *coroTask, startTerminal bool) (done 
 			goto handleTerminal
 		}
 	resume:
-		if task.flags&coroFlagSelectPending != 0 {
-			if coroSelectFinish(task) {
-				goto handleTerminal
+		if task.flags&(coroFlagChanSend|coroFlagSelectPending|coroFlagIOPending) != 0 {
+			if task.flags&coroFlagChanSend != 0 {
+				task.flags &^= coroFlagChanSend
+				if task.semaTicket.Swap(0) != 0 {
+					coroPanic(unsafe.Pointer(task), plainError("send on closed channel"))
+					goto handleTerminal
+				}
 			}
-		}
-		if task.flags&coroFlagIOPending != 0 {
-			if coroCompleteIO(task) {
-				goto handleWait
+			if task.flags&coroFlagSelectPending != 0 {
+				if coroSelectFinish(task) {
+					goto handleTerminal
+				}
+			}
+			if task.flags&coroFlagIOPending != 0 {
+				if coroCompleteIO(task) {
+					goto handleWait
+				}
 			}
 		}
 
@@ -1943,20 +1952,29 @@ func coroDriverStepLoop(task *coroTask, startTerminal bool) (done bool, nextTask
 		}
 
 	resume:
-		// Perform deferred cleanup for multi-case select or direct netpoll I/O
-		// now that this driver exclusively owns task.
-		if task.flags&coroFlagSelectPending != 0 {
-			if coroSelectFinish(task) {
-				goto handleTerminal
+		// Perform deferred cleanup for blocked channel sends, multi-case select,
+		// or direct netpoll I/O now that this driver exclusively owns task.
+		if task.flags&(coroFlagChanSend|coroFlagSelectPending|coroFlagIOPending) != 0 {
+			if task.flags&coroFlagChanSend != 0 {
+				task.flags &^= coroFlagChanSend
+				if task.semaTicket.Swap(0) != 0 {
+					coroPanic(unsafe.Pointer(task), plainError("send on closed channel"))
+					goto handleTerminal
+				}
 			}
-		}
-		if task.flags&coroFlagIOPending != 0 {
-			if coroCompleteIO(task) {
-				goto handleWait
+			if task.flags&coroFlagSelectPending != 0 {
+				if coroSelectFinish(task) {
+					goto handleTerminal
+				}
 			}
-			// Direct I/O completed! Reset probe misses so we can chain to the peer.
-			ioProbeMisses = 0
-			lastProbedIO = nil
+			if task.flags&coroFlagIOPending != 0 {
+				if coroCompleteIO(task) {
+					goto handleWait
+				}
+				// Direct I/O completed! Reset probe misses so we can chain to the peer.
+				ioProbeMisses = 0
+				lastProbedIO = nil
+			}
 		}
 
 		// Periodically honor Go scheduler preemption across all coroutine actions

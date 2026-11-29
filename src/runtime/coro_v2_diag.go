@@ -90,7 +90,12 @@ func coroTrackParked(task *coroTask) {
 		lock(&sh.lock)
 		if cap(sh.tasks) < newCap {
 			grown = grown[:len(sh.tasks)]
-			copy(grown, sh.tasks)
+			// Copy elements explicitly instead of calling copy()/runtime.slicecopy:
+			// runtime.lock does not emit race detector happens-before edges, whereas
+			// slicecopy explicitly instruments reads/writes under -race.
+			for i, t := range sh.tasks {
+				grown[i] = t
+			}
 			sh.tasks = grown
 		}
 		n = len(sh.tasks)
