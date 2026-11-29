@@ -1678,3 +1678,244 @@ func TestCoroV2StdSoundnessAndPooling(t *testing.T) {
 	runMode("coro_inline", "coro", "-d=coro=4")
 	runMode("coro_noinline", "coro", "-l -d=coro=4")
 }
+
+const closureSharingAndDeferLoopProgram = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+)
+
+type box struct {
+	n int
+}
+
+// 1. Sibling closures sharing a struct parameter where one writes a field.
+//go:noinline
+func aggregateField(p box) (func() int, func()) {
+	runtime.Gosched()
+	return func() int { return p.n }, func() { p.n = 17 }
+}
+
+// 2. Sibling closures sharing an array parameter mutated via element index and array slice.
+//go:noinline
+func aggregateArray(a [3]int) (func() (int, int), func()) {
+	runtime.Gosched()
+	return func() (int, int) { return a[1], a[2] }, func() {
+		a[1] = 29
+		s := a[:]
+		s[2] = 31
+	}
+}
+
+// 3. Escaping reader created before a strictly local non-escaping writer closure (PPARAM).
+//go:noinline
+func returnedCaptureParam(n int) func() int {
+	read := func() int { return n }
+	set := func() { n = 7 }
+	runtime.Gosched()
+	set()
+	return read
+}
+
+// 4. Escaping reader created before a strictly local non-escaping writer closure (PAUTO).
+//go:noinline
+func returnedCaptureLocal() func() int {
+	n := 3
+	read := func() int { return n }
+	set := func() { n = 7 }
+	runtime.Gosched()
+	set()
+	return read
+}
+
+// 5. Escaping reader mutated by a sibling defer closure before return.
+//go:noinline
+func deferMutatesParam(n int) func() int {
+	read := func() int { return n }
+	defer func() { n = 7 }()
+	runtime.Gosched()
+	return read
+}
+
+// 6. Escaping reader whose captured parameter is written by a channel receive.
+//go:noinline
+func recvCapture(n int, ch chan int) func() int {
+	read := func() int { return n }
+	n = <-ch
+	return read
+}
+
+// 7. Escaping reader whose captured struct field is written by a channel receive.
+//go:noinline
+func recvFieldCapture(p box, ch chan int) func() int {
+	read := func() int { return p.n }
+	p.n = <-ch
+	return read
+}
+
+// 8a. Top-level deferred loop capturing a per-iteration local x := i.
+var topDigits int
+
+//go:noinline
+func deferredLoopTop() {
+	for i := 1; i <= 3; i++ {
+		x := i
+		defer func() { topDigits = topDigits*10 + x }()
+		runtime.Gosched()
+	}
+}
+
+// 8b. Deferred closure inside a loop capturing a per-iteration local x := i.
+//go:noinline
+func deferredLoopLocal() int {
+	digits := 0
+	func() {
+		for i := 1; i <= 3; i++ {
+			x := i
+			defer func() { digits = digits*10 + x }()
+			runtime.Gosched()
+		}
+	}()
+	return digits
+}
+
+// 9. Deferred closure inside a loop where per-iteration local x is mutated after defer.
+//go:noinline
+func deferredLoopLocalPostMut() string {
+	var out []string
+	func() {
+		for i := 1; i <= 3; i++ {
+			x := i
+			defer func() { out = append(out, fmt.Sprintf("%d", x)) }()
+			x = i * 10
+			runtime.Gosched()
+		}
+	}()
+	return strings.Join(out, ",")
+}
+
+// 10. Deferred closure inside a loop capturing Go 1.22+ per-iteration for variable i.
+//go:noinline
+func deferredLoopVar() int {
+	digits := 0
+	func() {
+		for i := 1; i <= 3; i++ {
+			defer func() { digits = digits*10 + i }()
+			runtime.Gosched()
+		}
+	}()
+	return digits
+}
+
+// 11. Deferred closure inside a range loop capturing Go 1.22+ per-iteration value v.
+//go:noinline
+func deferredRangeVar() int {
+	digits := 0
+	func() {
+		for _, v := range []int{1, 2, 3} {
+			defer func() { digits = digits*10 + v }()
+			runtime.Gosched()
+		}
+	}()
+	return digits
+}
+
+func main() {
+	for _, p := range []int{1, 2, 4} {
+		runtime.GOMAXPROCS(p)
+		rf, wf := aggregateField(box{13})
+		wf()
+		ra, wa := aggregateArray([3]int{1, 2, 3})
+		wa()
+		a1, a2 := ra()
+		ch1 := make(chan int, 1)
+		ch1 <- 11
+		ch2 := make(chan int, 1)
+		ch2 <- 19
+		topDigits = 0
+		deferredLoopTop()
+		fmt.Printf("field=%d arr=%d,%d param=%d local=%d defmut=%d recv=%d recvf=%d dtop=%d dloop=%d dpost=%s dvar=%d drange=%d\n",
+			rf(), a1, a2,
+			returnedCaptureParam(3)(),
+			returnedCaptureLocal()(),
+			deferMutatesParam(3)(),
+			recvCapture(3, ch1)(),
+			recvFieldCapture(box{5}, ch2)(),
+			topDigits,
+			deferredLoopLocal(),
+			deferredLoopLocalPostMut(),
+			deferredLoopVar(),
+			deferredRangeVar(),
+		)
+	}
+}
+`
+
+const closureSharingAndDeferLoopWant = "field=17 arr=29,31 param=7 local=7 defmut=7 recv=11 recvf=19 dtop=321 dloop=321 dpost=30,20,10 dvar=321 drange=321"
+
+func TestCoroV2ClosureSharingAndDeferredLoop(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(closureSharingAndDeferLoopProgram), 0644); err != nil {
+		t.Fatal(err)
+	}
+	goBin := testenv.GoToolPath(t)
+	want := strings.Repeat(closureSharingAndDeferLoopWant+"\n", 3)
+
+	loweredFuncs := []string{
+		"aggregateField",
+		"aggregateArray",
+		"returnedCaptureParam",
+		"returnedCaptureLocal",
+		"deferMutatesParam",
+		"recvCapture",
+		"recvFieldCapture",
+		"deferredLoopTop",
+		"deferredLoopLocal.func1",
+		"deferredLoopLocalPostMut.func1",
+		"deferredLoopVar.func1",
+		"deferredRangeVar.func1",
+	}
+
+	runMode := func(name, goexp, gcflags string) {
+		t.Run(name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+name)
+			args := []string{"build"}
+			if gcflags != "" {
+				args = append(args, "-gcflags="+gcflags)
+			}
+			args = append(args, "-o", bin, src)
+			cmd := exec.Command(goBin, args...)
+			cmd.Env = append(os.Environ(), "GOEXPERIMENT="+goexp)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			log := strings.ReplaceAll(string(out), "\r\n", "\n")
+			if goexp == "coro" {
+				for _, fn := range loweredFuncs {
+					if !strings.Contains(log, "coro: func=main."+fn+" effect=may-suspend status=lower") {
+						t.Fatalf("main.%s was not converted to a coroutine state machine:\n%s", fn, log)
+					}
+				}
+			}
+			runCmd := exec.Command(bin)
+			runCmd.Env = append(os.Environ(), "GOGC=1")
+			runOut, err := runCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run failed: %v\n%s", err, runOut)
+			}
+			if got := strings.ReplaceAll(string(runOut), "\r\n", "\n"); got != want {
+				t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", got, want)
+			}
+		})
+	}
+
+	runMode("nocoro_inline", "nocoro", "")
+	runMode("nocoro_noinline", "nocoro", "-l")
+	runMode("coro_inline", "coro", "-d=coro=4")
+	runMode("coro_noinline", "coro", "-l -d=coro=4")
+}

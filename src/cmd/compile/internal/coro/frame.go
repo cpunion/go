@@ -105,7 +105,9 @@ func buildFrame(plan *Plan, info *FuncInfo, g *funcCFG) {
 		if nm, ok := n.(*ir.Name); ok {
 			if idx := addLocal(nm); idx >= 0 && idx < nVars {
 				setBit(addrDecl[bi], idx)
-				setBit(def[bi], idx)
+				// Do NOT set def[bi] here: ODCL alone does not write a value
+				// (e.g. loopvar.ForCapture assigns tmpFirst=true in ForStmt.Init
+				// before placing ODCL tmpFirst inside the loop body).
 				declBlocks[idx] = append(declBlocks[idx], bi)
 				if inLoop {
 					intraLoopDecl[idx] = true
@@ -474,9 +476,22 @@ func buildFrame(plan *Plan, info *FuncInfo, g *funcCFG) {
 		}
 	}
 
+	capturedByClosure := make(map[*ir.Name]bool)
+	ir.VisitList(fn.Body, func(n ir.Node) {
+		ce, ok := n.(*ir.ClosureExpr)
+		if !ok || ce.Func == nil || isUnwrappableGoDeferWrapper(ce.Func) {
+			return
+		}
+		for _, cv := range ce.Func.ClosureVars {
+			if cv.Outer != nil && cv.Outer.Curfn == fn {
+				capturedByClosure[cv.Outer.Canonical()] = true
+			}
+		}
+	})
+
 	needBox := make(map[*ir.Name]bool)
 	for i, nm := range locals {
-		if !needFrame[i] || !nm.Addrtaken() || g.internalTemps[nm] || len(declBlocks[i]) == 0 {
+		if !needFrame[i] || (!nm.Addrtaken() && !capturedByClosure[nm]) || g.internalTemps[nm] || len(declBlocks[i]) == 0 {
 			continue
 		}
 		if intraLoopDecl[i] || len(declBlocks[i]) > 1 {

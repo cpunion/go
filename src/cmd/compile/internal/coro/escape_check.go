@@ -544,27 +544,54 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 		}
 	}
 
-	// Collect non-defer closures (skip direct defer closure literals, which are
-	// handled by emitDeferStmt and run strictly before coroReleaseFrame).
+	// Collect ALL closures (including defer closures and non-escaping local
+	// closures) so mutation analysis sees every sibling closure that can modify
+	// a shared variable, while tracking non-defer closures separately for
+	// capture-mode decisions.
 	deferClosures := make(map[*ir.Func]bool)
+	var allClosures []*ir.Func
+	seenAllClo := make(map[*ir.Func]bool)
 	var closures []*ir.Func
+	seenClo := make(map[*ir.Func]bool)
 	closureBlock := make(map[*ir.Func]int)
+	addClo := func(clo *ir.Func, bi int, isDefer bool) {
+		if clo == nil || clo.ClosureParent != fn || isUnwrappableGoDeferWrapper(clo) {
+			return
+		}
+		if !seenAllClo[clo] {
+			seenAllClo[clo] = true
+			allClosures = append(allClosures, clo)
+		}
+		if !isDefer && !seenClo[clo] {
+			seenClo[clo] = true
+			closures = append(closures, clo)
+			closureBlock[clo] = bi
+		}
+	}
 	for bi, bb := range g.blocks {
 		for _, st := range bb.stmts {
-			if ds, ok := st.(*ir.GoDeferStmt); ok && ds.Op() == ir.ODEFER {
+			if ds, ok := st.(*ir.GoDeferStmt); ok && (ds.Op() == ir.ODEFER || ds.Op() == ir.OGO) {
 				if call, ok := ds.Call.(*ir.CallExpr); ok {
 					call = unwrapGoDeferCall(call)
+					isDefer := ds.Op() == ir.ODEFER
 					if ce, ok := call.Fun.(*ir.ClosureExpr); ok && ce.Func != nil {
-						deferClosures[ce.Func] = true
+						if isDefer {
+							deferClosures[ce.Func] = true
+						}
+						addClo(ce.Func, bi, isDefer)
+					}
+					for _, a := range call.Args {
+						ir.Visit(a, func(n ir.Node) {
+							if ce, ok := n.(*ir.ClosureExpr); ok && ce.Func != nil {
+								addClo(ce.Func, bi, false)
+							}
+						})
 					}
 				}
 			}
 			ir.Visit(st, func(n ir.Node) {
-				if ce, ok := n.(*ir.ClosureExpr); ok && ce.Func != nil && ce.Func.ClosureParent == fn {
-					if !deferClosures[ce.Func] {
-						closures = append(closures, ce.Func)
-						closureBlock[ce.Func] = bi
-					}
+				if ce, ok := n.(*ir.ClosureExpr); ok && ce.Func != nil {
+					addClo(ce.Func, bi, deferClosures[ce.Func])
 				}
 			})
 		}
@@ -575,9 +602,8 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 				return
 			}
 			ir.Visit(n, func(x ir.Node) {
-				if ce, ok := x.(*ir.ClosureExpr); ok && ce.Func != nil && ce.Func.ClosureParent == fn {
-					closures = append(closures, ce.Func)
-					closureBlock[ce.Func] = bi
+				if ce, ok := x.(*ir.ClosureExpr); ok && ce.Func != nil {
+					addClo(ce.Func, bi, false)
 				}
 			})
 		}
@@ -604,15 +630,24 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 		if n == nil {
 			return
 		}
-		if nm, ok := n.(*ir.Name); ok {
-			c := nm.Canonical()
-			if c.Curfn == fn {
-				writeCount[c]++
-				if writeBlocks[c] == nil {
-					writeBlocks[c] = make(map[int]bool)
-				}
-				writeBlocks[c][bi] = true
+		if base := frameBaseVar(n); base != nil && base.Curfn == fn {
+			writeCount[base]++
+			if writeBlocks[base] == nil {
+				writeBlocks[base] = make(map[int]bool)
 			}
+			writeBlocks[base][bi] = true
+		}
+	}
+	recordMutable := func(bi int, n ir.Node) {
+		if n == nil {
+			return
+		}
+		if base := frameBaseVar(n); base != nil && base.Curfn == fn {
+			writeCount[base] += 2 // address taken or array sliced -> treat as mutable
+			if writeBlocks[base] == nil {
+				writeBlocks[base] = make(map[int]bool)
+			}
+			writeBlocks[base][bi] = true
 		}
 	}
 	for bi, bb := range g.blocks {
@@ -661,8 +696,10 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 						recordWrite(bi, x.Var)
 					}
 				case *ir.AddrExpr:
-					if base := frameBaseVar(x.X); base != nil && base.Curfn == fn {
-						writeCount[base] += 2 // address taken -> treat as mutable
+					recordMutable(bi, x.X)
+				case *ir.SliceExpr:
+					if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() {
+						recordMutable(bi, x.X)
 					}
 				}
 			})
@@ -692,7 +729,8 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 		return false
 	}
 
-	// Helper: check if closure (or any nested closure inside it) mutates/takes addr of cv.
+	// Helper: check if closure (or any nested closure inside it) mutates,
+	// writes fields/array elements of, takes the address of, or slices array target.
 	var closureMutates func(cl *ir.Func, target *ir.Name) bool
 	closureMutates = func(cl *ir.Func, target *ir.Name) bool {
 		mutated := false
@@ -702,21 +740,29 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 			}
 			switch x := n.(type) {
 			case *ir.AssignStmt:
-				if nm, ok := x.X.(*ir.Name); ok && nm.Canonical() == target {
+				if frameBaseVar(x.X) == target {
 					mutated = true
 				}
 			case *ir.AssignOpStmt:
-				if nm, ok := x.X.(*ir.Name); ok && nm.Canonical() == target {
+				if frameBaseVar(x.X) == target {
 					mutated = true
 				}
 			case *ir.AssignListStmt:
 				for _, l := range x.Lhs {
-					if nm, ok := l.(*ir.Name); ok && nm.Canonical() == target {
+					if frameBaseVar(l) == target {
 						mutated = true
 					}
 				}
+			case *ir.RangeStmt:
+				if frameBaseVar(x.Key) == target || frameBaseVar(x.Value) == target {
+					mutated = true
+				}
 			case *ir.AddrExpr:
-				if base := frameBaseVar(x.X); base != nil && base == target {
+				if frameBaseVar(x.X) == target {
+					mutated = true
+				}
+			case *ir.SliceExpr:
+				if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() && frameBaseVar(x.X) == target {
 					mutated = true
 				}
 			case *ir.ClosureExpr:
@@ -753,15 +799,30 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 		}
 	}
 
-	// First collect every captured outer var and check whether ALL closures
-	// capturing it can safely use value-capture.
+	// First scan EVERY sibling closure (including non-escaping local closures
+	// and defer closures) for mutations of any outer variable.
 	capturedByAny := make(map[*ir.Name]bool)
 	cannotValCap := make(map[*ir.Name]bool)
 
-	for _, clo := range closures {
-		if info.NonEscapingClosures[clo] {
-			continue
+	for _, clo := range allClosures {
+		for _, cv := range clo.ClosureVars {
+			if cv.Outer == nil || cv.Outer.Curfn != fn {
+				continue
+			}
+			c := cv.Outer.Canonical()
+			if closureMutates(clo, cv.Canonical()) {
+				cannotValCap[c] = true
+			}
 		}
+	}
+
+	// Next check every non-defer closure for value-capture safety. Only
+	// escaping closures register variables in capturedByAny (non-escaping
+	// closures never keep the frame alive), but non-escaping closures still
+	// constrain cannotValCap because rebindNestedClosure applies ValCaptureVars
+	// uniformly across all non-defer closures.
+	for _, clo := range closures {
+		isLocalClo := info.NonEscapingClosures[clo]
 		cbi := closureBlock[clo]
 		for _, cv := range clo.ClosureVars {
 			if cv.Outer == nil || cv.Outer.Curfn != fn {
@@ -772,8 +833,10 @@ func (p *Plan) analyzeClosureCaptures(info *FuncInfo, g *funcCFG, locals []*ir.N
 			if c.Class == ir.PAUTO && !isFrameLocal[c] {
 				continue
 			}
-			capturedByAny[c] = true
-			if c.Addrtaken() || needBox[c] || closureMutates(clo, cv.Canonical()) {
+			if !isLocalClo {
+				capturedByAny[c] = true
+			}
+			if c.Addrtaken() || needBox[c] || cannotValCap[c] {
 				cannotValCap[c] = true
 				continue
 			}
@@ -828,18 +891,30 @@ func writePrecedesClosureInBlock(bb *basicBlock, v *ir.Name, clo *ir.Func) bool 
 			}
 			switch x := n.(type) {
 			case *ir.AssignStmt:
-				if nm, ok := x.X.(*ir.Name); ok && nm.Canonical() == v {
+				if frameBaseVar(x.X) == v {
 					hasWrite = true
 				}
 			case *ir.AssignOpStmt:
-				if nm, ok := x.X.(*ir.Name); ok && nm.Canonical() == v {
+				if frameBaseVar(x.X) == v {
 					hasWrite = true
 				}
 			case *ir.AssignListStmt:
 				for _, l := range x.Lhs {
-					if nm, ok := l.(*ir.Name); ok && nm.Canonical() == v {
+					if frameBaseVar(l) == v {
 						hasWrite = true
 					}
+				}
+			case *ir.RangeStmt:
+				if frameBaseVar(x.Key) == v || frameBaseVar(x.Value) == v {
+					hasWrite = true
+				}
+			case *ir.AddrExpr:
+				if frameBaseVar(x.X) == v {
+					hasWrite = true
+				}
+			case *ir.SliceExpr:
+				if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() && frameBaseVar(x.X) == v {
+					hasWrite = true
 				}
 			}
 		})
