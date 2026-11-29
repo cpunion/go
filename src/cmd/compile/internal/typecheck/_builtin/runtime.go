@@ -200,6 +200,7 @@ func coroSpawnFrame(ctx unsafe.Pointer, frame unsafe.Pointer, resume func(unsafe
 func coroSpawnOpaque(ctx unsafe.Pointer, fn func()) bool
 func coroAwaitFrame(ctx unsafe.Pointer, frame unsafe.Pointer, resume func(unsafe.Pointer) uint8) uint8
 func coroDefer(ctx unsafe.Pointer, fn func())
+func coroDefer1(ctx unsafe.Pointer, fn func(unsafe.Pointer), arg unsafe.Pointer)
 func coroDeferCoro(ctx unsafe.Pointer, frame unsafe.Pointer, resume func(unsafe.Pointer) uint8)
 func coroPanic(ctx unsafe.Pointer, val interface{})
 func coroGoexit(ctx unsafe.Pointer)

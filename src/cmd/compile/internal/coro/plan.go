@@ -65,12 +65,22 @@ const (
 
 // Plan summarizes coroutine analysis results for a package.
 type Plan struct {
-	Pkg         *ir.Package
-	Funcs       []*ir.Func
-	Lowered     map[*ir.Func]*FuncInfo
-	SkipReason  map[*ir.Func]string
-	HasSuspend  map[*ir.Func]bool
-	postRebinds []func()
+	Pkg           *ir.Package
+	Funcs         []*ir.Func
+	Lowered       map[*ir.Func]*FuncInfo
+	SkipReason    map[*ir.Func]string
+	HasSuspend    map[*ir.Func]bool
+	postRebinds   []func()
+	inPkg         map[*ir.Func]bool
+	paramNoEsc    map[paramEscKey]bool
+	paramEscVis   map[paramEscKey]bool
+	deferMethAdps map[deferMethKey]*ir.Func
+	deferFnSeq    int
+}
+
+type deferMethKey struct {
+	recv *types.Type
+	sel  *types.Sym
 }
 
 // FuncInfo holds lowering metadata for one lowered function.
@@ -88,11 +98,15 @@ type FuncInfo struct {
 	closureKeepsFrame bool // a closure value retains a pointer to this frame
 
 	// Frame field indices (populated by frame.go).
-	StateField  *types.Field
-	ParamFields []*types.Field // matches receiver (if any) + regular params
-	CapFields   []*types.Field // matches Orig.ClosureVars
-	ResFields   []*types.Field // matches results
-	VarFields   map[*ir.Name]*types.Field
+	StateField          *types.Field
+	ParamFields         []*types.Field // matches receiver (if any) + regular params
+	CapFields           []*types.Field // matches Orig.ClosureVars
+	ResFields           []*types.Field // matches results
+	VarFields           map[*ir.Name]*types.Field
+	BoxedVars           map[*ir.Name]*types.Field // PAUTO locals stored as *T cells (allocated at ODCL)
+	NonEscapingAddrVars map[*ir.Name]bool         // frame vars whose OADDR/OSLICE uses never escape
+	ValCaptureVars      map[*ir.Name]bool         // read-only frame vars safe to value-capture in closures
+	NonEscapingClosures map[*ir.Func]bool         // nested closures that never escape Orig
 }
 
 // shouldCompilePackage reports whether the current package is eligible for
@@ -202,6 +216,17 @@ func analyze(pkg *ir.Package) *Plan {
 		inPkg[fn] = true
 	}
 
+	hasDirectRecover := make(map[*ir.Func]bool)
+	for _, fn := range p.Funcs {
+		if fn.Body != nil {
+			ir.VisitList(fn.Body, func(n ir.Node) {
+				if n.Op() == ir.ORECOVER {
+					hasDirectRecover[fn] = true
+				}
+			})
+		}
+	}
+
 	syncCalls := make(map[*ir.Func][]*ir.Func)
 	for _, fn := range p.Funcs {
 		if reason := basicIneligibleReason(fn); reason != "" {
@@ -223,6 +248,41 @@ func analyze(pkg *ir.Package) *Plan {
 				}
 			case ir.OSEND, ir.ORECV, ir.OAS2RECV, ir.OSELECT, ir.OGO:
 				p.HasSuspend[fn] = true
+			case ir.ODEFER:
+				gs := n.(*ir.GoDeferStmt)
+				call, ok := gs.Call.(*ir.CallExpr)
+				if !ok {
+					return
+				}
+				call = unwrapGoDeferCall(call)
+				if call.Op() == ir.OCALLINTER {
+					if reason := disqualifyingInterfaceCall(call); reason != "" {
+						p.SkipReason[fn] = reason
+						return
+					}
+					if matchIfaceIO(call) != ioNone || matchStdlibAccept(call) != acceptNone {
+						p.HasSuspend[fn] = true
+					}
+					return
+				}
+				if call.Op() == ir.OCALLFUNC || call.Op() == ir.OCALLMETH {
+					if isSuspendingBuiltinCall(call) || matchStdlibIO(call) != ioNone ||
+						matchStdlibSync(call) != syncNone || matchStdlibAccept(call) != acceptNone {
+						p.HasSuspend[fn] = true
+						return
+					}
+					if reason := disqualifyingCallReason(call); reason != "" {
+						p.SkipReason[fn] = reason
+						return
+					}
+					if callee := staticLocalCallee(call, inPkg); callee != nil {
+						if hasDirectRecover[callee] && callee.OClosure == nil {
+							p.SkipReason[fn] = "defers recover helper"
+							return
+						}
+						calls = append(calls, callee)
+					}
+				}
 			case ir.ORANGE:
 				rn := n.(*ir.RangeStmt)
 				if rn.X != nil && rn.X.Type() != nil && rn.X.Type().IsChan() {
@@ -296,6 +356,25 @@ func analyze(pkg *ir.Package) *Plan {
 					break
 				}
 			}
+		}
+	}
+
+	// Guard functions that directly call recover(): a lowered function rewrites
+	// recover() to runtime.coroRecover(ctx), which only recovers panics unwound
+	// through a lowered parent's coroDeferCoro chain. If a non-closure function
+	// or a closure whose parent is not lowered directly calls recover(), keep it
+	// as a plain Go function so Go's native direct-defer recover semantics hold.
+	for _, fn := range p.Funcs {
+		if p.SkipReason[fn] != "" || !p.HasSuspend[fn] || !hasDirectRecover[fn] {
+			continue
+		}
+		if fn.OClosure == nil {
+			p.SkipReason[fn] = "direct recover in non-closure"
+			continue
+		}
+		parent := fn.ClosureParent
+		if parent == nil || p.SkipReason[parent] != "" || !p.HasSuspend[parent] {
+			p.SkipReason[fn] = "recover in unlowered parent"
 		}
 	}
 
@@ -784,7 +863,7 @@ func disqualifyingCallReason(call *ir.CallExpr) string {
 		switch name {
 		case "cgocall", "asmcgocall":
 			return "calls cgo"
-		case "LockOSThread", "UnlockOSThread", "ReadMemStats", "SetFinalizer":
+		case "LockOSThread", "UnlockOSThread", "ReadMemStats", "SetFinalizer", "Caller":
 			return "calls runtime host op"
 		}
 	case "os/signal":

@@ -305,8 +305,17 @@ func coroSelect(ctx unsafe.Pointer, cas0 *scase, nsends, nrecvs int, block bool,
 		return true
 	}
 	scases := unsafe.Slice(cas0, ncases)
-	pollorder := make([]uint16, 0, ncases)
-	lockorder := make([]uint16, ncases)
+	var pollBuf [8]uint16
+	var lockBuf [8]uint16
+	var pollorder []uint16
+	var lockorder []uint16
+	if ncases <= len(pollBuf) {
+		pollorder = pollBuf[:0]
+		lockorder = lockBuf[:ncases]
+	} else {
+		pollorder = make([]uint16, 0, ncases)
+		lockorder = make([]uint16, ncases)
+	}
 	norder := 0
 	for i := range scases {
 		cas := &scases[i]
@@ -456,9 +465,16 @@ func coroSelect(ctx unsafe.Pointer, cas0 *scase, nsends, nrecvs int, block bool,
 
 	// Pass 2: enqueue on all non-nil channels.
 	io := task.ensureIOState()
-	io.selectCases = make([]scase, ncases)
+	if ncases <= len(io.selectCasesInline) {
+		io.selectCases = io.selectCasesInline[:ncases]
+		io.selectLockOrder = io.selectLockInline[:len(lockorder)]
+	} else {
+		io.selectCases = make([]scase, ncases)
+		io.selectLockOrder = make([]uint16, len(lockorder))
+	}
 	copy(io.selectCases, scases)
-	io.selectLockOrder = lockorder
+	copy(io.selectLockOrder, lockorder)
+	lockorder = io.selectLockOrder
 	io.selectNSends = nsends
 	io.selectChosen = chosen
 	io.selectOKOut = ok
@@ -554,6 +570,7 @@ func coroSelectFinish(task *coroTask) bool {
 	if io.selectOKOut != nil {
 		*io.selectOKOut = recvOK
 	}
+	clear(scases)
 	io.selectCases = nil
 	io.selectLockOrder = nil
 	io.selectSGList = nil

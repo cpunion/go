@@ -12,18 +12,20 @@ import (
 )
 
 type coroIOState struct {
-	chanOK          *bool
-	rootOwner       atomic.Uintptr
-	sleepTimer      *timer
-	selectCases     []scase
-	selectLockOrder []uint16
-	selectSGList    *sudog
-	selectWinner    *sudog
-	selectNSends    int
-	selectCase      int
-	selectOK        bool
-	selectChosen    *int
-	selectOKOut     *bool
+	chanOK            *bool
+	rootOwner         atomic.Uintptr
+	sleepTimer        *timer
+	selectCasesInline [8]scase
+	selectLockInline  [8]uint16
+	selectCases       []scase
+	selectLockOrder   []uint16
+	selectSGList      *sudog
+	selectWinner      *sudog
+	selectNSends      int
+	selectCase        int
+	selectOK          bool
+	selectChosen      *int
+	selectOKOut       *bool
 }
 
 func (task *coroTask) ensureIOState() *coroIOState {

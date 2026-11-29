@@ -607,3 +607,48 @@ func TestCoroV2BlockedSendOnClosedChannel(t *testing.T) {
 	}
 	runtime.CoroV2ReleaseFrameForTest(fp)
 }
+
+func TestCoroV2RootParkWakeRace(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(4))
+	type recvFrame struct {
+		hdr   runtime.CoroV2Header
+		state uint32
+		ch    chan int
+		val   int
+	}
+	typ := runtime.CoroV2TypeOfForTest(recvFrame{})
+
+	const goroutines = 32
+	const iters = 300
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	for g := range goroutines {
+		go func(id int) {
+			defer wg.Done()
+			for i := range iters {
+				ch := make(chan int)
+				go func(v int) {
+					ch <- v
+				}(id*iters + i)
+				fp := runtime.CoroV2AllocForTest(typ)
+				f := (*recvFrame)(fp)
+				f.ch = ch
+				runtime.CoroV2RunFrameForTest(fp, func(ctx unsafe.Pointer) uint8 {
+					rf := (*recvFrame)(ctx)
+					if rf.state == 0 {
+						rf.state = 1
+						if runtime.CoroV2ChanRecvForTest(ctx, rf.ch, unsafe.Pointer(&rf.val), nil) {
+							return runtime.CoroV2ActionWaitForTest()
+						}
+					}
+					return runtime.CoroV2ActionCompleteForTest()
+				})
+				if f.val != id*iters+i {
+					t.Errorf("val=%d want %d", f.val, id*iters+i)
+				}
+				runtime.CoroV2ReleaseFrameForTest(fp)
+			}
+		}(g)
+	}
+	wg.Wait()
+}

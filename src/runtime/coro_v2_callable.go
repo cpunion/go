@@ -15,7 +15,7 @@ import (
 // coroCallableEntry maps an ordinary Go function/method entry PC to its
 // compiler-generated coroutine factory funcval and optional result copier.
 type coroCallableEntry struct {
-	pc        uintptr
+	pc        atomic.Uintptr
 	factory   unsafe.Pointer
 	resCopier unsafe.Pointer // func(frame unsafe.Pointer, out0 *R0, ...); nil for void
 	isMethod  bool
@@ -35,7 +35,7 @@ var coroCallables struct {
 // coroIOEntry maps a concrete stdlib Read/Write method PC (e.g. (*os.File).Read,
 // (*net.TCPConn).Read) to direct netpoll start/finish adapters for interface I/O.
 type coroIOEntry struct {
-	pc     uintptr
+	pc     atomic.Uintptr
 	start  unsafe.Pointer
 	finish unsafe.Pointer
 }
@@ -54,7 +54,7 @@ var coroIOAdapters struct {
 // coroAcceptEntry maps a concrete stdlib Listener.Accept method PC to a direct
 // netpoll step adapter.
 type coroAcceptEntry struct {
-	pc   uintptr
+	pc   atomic.Uintptr
 	step unsafe.Pointer
 }
 
@@ -88,14 +88,15 @@ func coroLookupPCEntry(pc uintptr, wantMethod bool) (factory unsafe.Pointer, res
 	}
 	idx := coroCallableHash(pc) & tbl.mask
 	for {
-		e := tbl.entries[idx]
-		if e.pc == pc {
+		e := &tbl.entries[idx]
+		epc := e.pc.Load()
+		if epc == pc {
 			if e.isMethod != wantMethod {
 				return nil, nil
 			}
 			return e.factory, e.resCopier
 		}
-		if e.pc == 0 {
+		if epc == 0 {
 			return nil, nil
 		}
 		idx = (idx + 1) & tbl.mask
@@ -113,40 +114,48 @@ func coroRegisterCallableEntry(pc uintptr, facPtr, resPtr unsafe.Pointer, isMeth
 	}
 	lock(&coroCallables.lock)
 	old := coroCallables.table.Load()
-	var nCap uintptr = 64
+	var nCap uintptr = 256
 	if old != nil {
 		idx := coroCallableHash(pc) & old.mask
 		for {
-			if old.entries[idx].pc == pc {
-				old.entries[idx].factory = facPtr
-				old.entries[idx].resCopier = resPtr
-				old.entries[idx].isMethod = isMethod
+			e := &old.entries[idx]
+			epc := e.pc.Load()
+			if epc == pc {
+				e.factory = facPtr
+				e.resCopier = resPtr
+				e.isMethod = isMethod
 				unlock(&coroCallables.lock)
 				return
 			}
-			if old.entries[idx].pc == 0 {
+			if epc == 0 {
+				if (old.count+1)*2 <= uintptr(len(old.entries)) {
+					e.factory = facPtr
+					e.resCopier = resPtr
+					e.isMethod = isMethod
+					e.pc.Store(pc)
+					old.count++
+					unlock(&coroCallables.lock)
+					return
+				}
 				break
 			}
 			idx = (idx + 1) & old.mask
 		}
-		if (old.count+1)*2 <= uintptr(len(old.entries)) {
-			nCap = uintptr(len(old.entries))
-		} else {
-			nCap = uintptr(len(old.entries)) * 2
-		}
+		nCap = uintptr(len(old.entries)) * 2
 	}
 	nt := &coroCallableTable{
 		mask:    nCap - 1,
 		entries: make([]coroCallableEntry, nCap),
 	}
 	if old != nil {
-		for _, e := range old.entries {
-			if e.pc != 0 {
-				coroCallableInsert(nt, e)
+		for i := range old.entries {
+			e := &old.entries[i]
+			if epc := e.pc.Load(); epc != 0 {
+				coroCallableInsert(nt, epc, e.factory, e.resCopier, e.isMethod)
 			}
 		}
 	}
-	coroCallableInsert(nt, coroCallableEntry{pc: pc, factory: facPtr, resCopier: resPtr, isMethod: isMethod})
+	coroCallableInsert(nt, pc, facPtr, resPtr, isMethod)
 	coroCallables.table.Store(nt)
 	unlock(&coroCallables.lock)
 }
@@ -179,12 +188,15 @@ func coroRegisterCallableAwait(fn any, factory any, resCopier any, isMethod bool
 	coroRegisterCallableEntry(fv.fn, ff.data, resPtr, isMethod)
 }
 
-func coroCallableInsert(nt *coroCallableTable, e coroCallableEntry) {
-	idx := coroCallableHash(e.pc) & nt.mask
-	for nt.entries[idx].pc != 0 {
+func coroCallableInsert(nt *coroCallableTable, pc uintptr, facPtr, resPtr unsafe.Pointer, isMethod bool) {
+	idx := coroCallableHash(pc) & nt.mask
+	for nt.entries[idx].pc.Load() != 0 {
 		idx = (idx + 1) & nt.mask
 	}
-	nt.entries[idx] = e
+	nt.entries[idx].factory = facPtr
+	nt.entries[idx].resCopier = resPtr
+	nt.entries[idx].isMethod = isMethod
+	nt.entries[idx].pc.Store(pc)
 	nt.count++
 }
 
@@ -273,41 +285,52 @@ func coroRegisterIO(methodFn, startFn, finishFn any) {
 	if old != nil {
 		idx := coroCallableHash(pc) & old.mask
 		for {
-			if old.entries[idx].pc == pc {
-				old.entries[idx].start = sf.data
-				old.entries[idx].finish = ff.data
+			e := &old.entries[idx]
+			epc := e.pc.Load()
+			if epc == pc {
+				e.start = sf.data
+				e.finish = ff.data
 				unlock(&coroIOAdapters.lock)
 				return
 			}
-			if old.entries[idx].pc == 0 {
+			if epc == 0 {
+				if (old.count+1)*2 <= uintptr(len(old.entries)) {
+					e.start = sf.data
+					e.finish = ff.data
+					e.pc.Store(pc)
+					old.count++
+					unlock(&coroIOAdapters.lock)
+					return
+				}
 				break
 			}
 			idx = (idx + 1) & old.mask
 		}
-		if (old.count+1)*2 <= uintptr(len(old.entries)) {
-			nCap = uintptr(len(old.entries))
-		} else {
-			nCap = uintptr(len(old.entries)) * 2
-		}
+		nCap = uintptr(len(old.entries)) * 2
 	}
 	nt := &coroIOTable{mask: nCap - 1, entries: make([]coroIOEntry, nCap)}
 	if old != nil {
-		for _, e := range old.entries {
-			if e.pc != 0 {
-				idx := coroCallableHash(e.pc) & nt.mask
-				for nt.entries[idx].pc != 0 {
+		for i := range old.entries {
+			e := &old.entries[i]
+			if epc := e.pc.Load(); epc != 0 {
+				idx := coroCallableHash(epc) & nt.mask
+				for nt.entries[idx].pc.Load() != 0 {
 					idx = (idx + 1) & nt.mask
 				}
-				nt.entries[idx] = e
+				nt.entries[idx].start = e.start
+				nt.entries[idx].finish = e.finish
+				nt.entries[idx].pc.Store(epc)
 				nt.count++
 			}
 		}
 	}
 	idx := coroCallableHash(pc) & nt.mask
-	for nt.entries[idx].pc != 0 {
+	for nt.entries[idx].pc.Load() != 0 {
 		idx = (idx + 1) & nt.mask
 	}
-	nt.entries[idx] = coroIOEntry{pc: pc, start: sf.data, finish: ff.data}
+	nt.entries[idx].start = sf.data
+	nt.entries[idx].finish = ff.data
+	nt.entries[idx].pc.Store(pc)
 	nt.count++
 	coroIOAdapters.table.Store(nt)
 	unlock(&coroIOAdapters.lock)
@@ -337,11 +360,12 @@ func coroLookupIO(itab, data unsafe.Pointer, methodIdx uintptr) (start, finish, 
 	}
 	idx := coroCallableHash(fnPC) & tbl.mask
 	for {
-		e := tbl.entries[idx]
-		if e.pc == fnPC {
+		e := &tbl.entries[idx]
+		epc := e.pc.Load()
+		if epc == fnPC {
 			return e.start, e.finish, data
 		}
-		if e.pc == 0 {
+		if epc == 0 {
 			return nil, nil, nil
 		}
 		idx = (idx + 1) & tbl.mask
@@ -366,40 +390,48 @@ func net_coroRegisterAccept(methodFn, stepFn any) {
 	if old != nil {
 		idx := coroCallableHash(pc) & old.mask
 		for {
-			if old.entries[idx].pc == pc {
-				old.entries[idx].step = sf.data
+			e := &old.entries[idx]
+			epc := e.pc.Load()
+			if epc == pc {
+				e.step = sf.data
 				unlock(&coroAcceptAdapters.lock)
 				return
 			}
-			if old.entries[idx].pc == 0 {
+			if epc == 0 {
+				if (old.count+1)*2 <= uintptr(len(old.entries)) {
+					e.step = sf.data
+					e.pc.Store(pc)
+					old.count++
+					unlock(&coroAcceptAdapters.lock)
+					return
+				}
 				break
 			}
 			idx = (idx + 1) & old.mask
 		}
-		if (old.count+1)*2 <= uintptr(len(old.entries)) {
-			nCap = uintptr(len(old.entries))
-		} else {
-			nCap = uintptr(len(old.entries)) * 2
-		}
+		nCap = uintptr(len(old.entries)) * 2
 	}
 	nt := &coroAcceptTable{mask: nCap - 1, entries: make([]coroAcceptEntry, nCap)}
 	if old != nil {
-		for _, e := range old.entries {
-			if e.pc != 0 {
-				idx := coroCallableHash(e.pc) & nt.mask
-				for nt.entries[idx].pc != 0 {
+		for i := range old.entries {
+			e := &old.entries[i]
+			if epc := e.pc.Load(); epc != 0 {
+				idx := coroCallableHash(epc) & nt.mask
+				for nt.entries[idx].pc.Load() != 0 {
 					idx = (idx + 1) & nt.mask
 				}
-				nt.entries[idx] = e
+				nt.entries[idx].step = e.step
+				nt.entries[idx].pc.Store(epc)
 				nt.count++
 			}
 		}
 	}
 	idx := coroCallableHash(pc) & nt.mask
-	for nt.entries[idx].pc != 0 {
+	for nt.entries[idx].pc.Load() != 0 {
 		idx = (idx + 1) & nt.mask
 	}
-	nt.entries[idx] = coroAcceptEntry{pc: pc, step: sf.data}
+	nt.entries[idx].step = sf.data
+	nt.entries[idx].pc.Store(pc)
 	nt.count++
 	coroAcceptAdapters.table.Store(nt)
 	unlock(&coroAcceptAdapters.lock)
@@ -419,11 +451,12 @@ func coroLookupAccept(itab, data unsafe.Pointer, methodIdx uintptr) (step, recv 
 	}
 	idx := coroCallableHash(fnPC) & tbl.mask
 	for {
-		e := tbl.entries[idx]
-		if e.pc == fnPC {
+		e := &tbl.entries[idx]
+		epc := e.pc.Load()
+		if epc == fnPC {
 			return e.step, data
 		}
-		if e.pc == 0 {
+		if epc == 0 {
 			return nil, nil
 		}
 		idx = (idx + 1) & tbl.mask
