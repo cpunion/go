@@ -107,7 +107,7 @@ func (p *Plan) samePkgParamDoesNotEscape(fn *ir.Func, paramIdx int) bool {
 		p.paramNoEsc[key] = false
 		return false
 	}
-	res := p.varUsesDoNotEscapeInNodes(fn, fn.Body, target, make(map[*ir.Name]bool))
+	res := p.varUsesDoNotEscapeInNodes(fn, fn.Body, nil, target, make(map[*ir.Name]bool))
 	p.paramNoEsc[key] = res
 	return res
 }
@@ -117,63 +117,191 @@ type paramEscKey struct {
 	idx int
 }
 
+// forEachTermExpr invokes visit for every expression carried directly by bb.term
+// (outside bb.stmts), along with whether passing a pointer/slice at the root of
+// that expression is provably non-escaping.
+func (p *Plan) forEachTermExpr(bb *basicBlock, visit func(expr ir.Node, safe bool)) {
+	t := &bb.term
+	switch t.kind {
+	case termIO:
+		visit(t.ioRecv, true)
+		visit(t.ioBuf, true)
+	case termIfaceIO:
+		visit(t.ioRecv, false)
+		visit(t.ioBuf, false)
+	case termSync:
+		visit(t.syncRecv, true)
+	case termAccept:
+		visit(t.acceptRecv, t.acceptKind != acceptIface)
+	case termAwait:
+		for i, a := range t.awaitArgs {
+			visit(a, p.samePkgParamDoesNotEscape(t.awaitCallee, i))
+		}
+	case termDynAwait:
+		visit(t.dynRecv, false)
+		visit(t.dynFun, false)
+		for _, a := range t.dynArgs {
+			visit(a, false)
+		}
+	case termChanSend:
+		visit(t.ch, true)
+		visit(t.val, false)
+	case termChanRecv:
+		visit(t.ch, true)
+	case termSelect:
+		for _, c := range t.selCases {
+			visit(c.ch, true)
+			visit(c.val, !c.isSend)
+		}
+	case termBranch:
+		visit(t.cond, true)
+	case termSleep:
+		visit(t.arg, true)
+	case termPanic:
+		visit(t.arg, false)
+	}
+}
+
 // varUsesDoNotEscapeInNodes reports whether every use of target (a non-Addrtaken
-// local or parameter of fn) within stmts is provably non-escaping.
-func (p *Plan) varUsesDoNotEscapeInNodes(fn *ir.Func, stmts ir.Nodes, target *ir.Name, visited map[*ir.Name]bool) bool {
+// local or parameter of fn) within stmts (and cfg terminators, when cfg != nil)
+// is provably non-escaping.
+func (p *Plan) varUsesDoNotEscapeInNodes(fn *ir.Func, stmts ir.Nodes, cfg *funcCFG, target *ir.Name, visited map[*ir.Name]bool) bool {
 	if visited[target] {
 		return false
 	}
 	visited[target] = true
 	defer delete(visited, target)
 
-	var parentStack []ir.Node
 	ok := true
-	var walk func(n ir.Node)
-	walk = func(n ir.Node) {
-		if !ok || n == nil {
+	walkRoot := func(root ir.Node, rootSafe bool) {
+		if !ok || root == nil {
 			return
 		}
-		switch x := n.(type) {
-		case *ir.Name:
-			if x.Canonical() == target {
-				if !p.exprUseDoesNotEscape(fn, stmts, x, parentStack, target, visited) {
-					ok = false
-				}
+		var parentStack []ir.Node
+		var walk func(n ir.Node)
+		walk = func(n ir.Node) {
+			if !ok || n == nil {
+				return
 			}
-			return
-		case *ir.ClosureExpr:
-			if x.Func != nil {
-				for _, cv := range x.Func.ClosureVars {
-					if cv.Outer != nil && cv.Outer.Canonical() == target {
+			switch x := n.(type) {
+			case *ir.Name:
+				if x.Canonical() == target {
+					if !p.exprUseDoesNotEscape(fn, stmts, cfg, x, parentStack, rootSafe, target, visited) {
 						ok = false
-						return
 					}
 				}
+				return
+			case *ir.ClosureExpr:
+				if x.Func != nil {
+					for _, cv := range x.Func.ClosureVars {
+						if cv.Outer != nil && cv.Outer.Canonical() == target {
+							ok = false
+							return
+						}
+					}
+				}
+				return
 			}
-			return
+			parentStack = append(parentStack, n)
+			ir.DoChildren(n, func(child ir.Node) bool {
+				walk(child)
+				return !ok
+			})
+			parentStack = parentStack[:len(parentStack)-1]
 		}
-		parentStack = append(parentStack, n)
-		ir.DoChildren(n, func(child ir.Node) bool {
-			walk(child)
-			return !ok
-		})
-		parentStack = parentStack[:len(parentStack)-1]
+		walk(root)
 	}
 	for _, s := range stmts {
-		walk(s)
+		walkRoot(s, true)
 		if !ok {
 			return false
+		}
+	}
+	if cfg != nil {
+		for _, bb := range cfg.blocks {
+			p.forEachTermExpr(bb, func(expr ir.Node, safe bool) {
+				walkRoot(expr, safe)
+			})
+			if !ok {
+				return false
+			}
 		}
 	}
 	return ok
 }
 
+// lvalueUseDoesNotEscape checks whether an addressable lvalue residing inside
+// a tracked object's memory (e.g. s[i], *p, p.f) is used without taking an
+// escaping interior address or array slice of that memory.
+func (p *Plan) lvalueUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, cfg *funcCFG, lval ir.Node, parents []ir.Node, rootSafe bool, selfVar *ir.Name, visited map[*ir.Name]bool) bool {
+	cur := lval
+	for len(parents) > 0 {
+		par := parents[len(parents)-1]
+		rest := parents[:len(parents)-1]
+		switch par.Op() {
+		case ir.OPAREN:
+			cur = par
+			parents = rest
+			continue
+		case ir.ODOT:
+			if par.(*ir.SelectorExpr).X == cur {
+				cur = par
+				parents = rest
+				continue
+			}
+			return true
+		case ir.OINDEX:
+			ix := par.(*ir.IndexExpr)
+			if ix.X == cur && cur.Type() != nil && cur.Type().IsArray() {
+				cur = par
+				parents = rest
+				continue
+			}
+			return true
+		case ir.OADDR:
+			if par.(*ir.AddrExpr).X == cur {
+				return p.exprUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
+			}
+			return false
+		case ir.OSLICE, ir.OSLICE3, ir.OSLICEARR, ir.OSLICE3ARR:
+			sl := par.(*ir.SliceExpr)
+			if sl.X == cur && cur.Type() != nil && cur.Type().IsArray() {
+				return p.exprUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
+			}
+			return true
+		case ir.ODOTMETH:
+			sel := par.(*ir.SelectorExpr)
+			if sel.X == cur && sel.Selection != nil && sel.Selection.Type != nil &&
+				sel.Selection.Type.Recv() != nil && sel.Selection.Type.Recv().Type.IsPtr() {
+				if len(rest) == 0 {
+					return false
+				}
+				call, ok := rest[len(rest)-1].(*ir.CallExpr)
+				if !ok || call.Fun != par {
+					return false
+				}
+				if call.GoDefer && !isInsideDeferNotGo(rest[:len(rest)-1]) {
+					return false
+				}
+				return p.callArgDoesNotEscape(call, -1)
+			}
+			return true
+		default:
+			// Reading the element/field by value or assigning into it does not
+			// expose an interior pointer to cur's storage.
+			return true
+		}
+	}
+	return true
+}
+
 // exprUseDoesNotEscape checks whether child (an address/slice/var expression)
 // used within parentStack (innermost parent at end) provably cannot escape fn.
-func (p *Plan) exprUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, child ir.Node, parents []ir.Node, selfVar *ir.Name, visited map[*ir.Name]bool) bool {
+// rootSafe specifies whether reaching the root of the expression tree (len(parents)==0)
+// is safe (true for standalone statement roots; terminator-specific for bb.term).
+func (p *Plan) exprUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, cfg *funcCFG, child ir.Node, parents []ir.Node, rootSafe bool, selfVar *ir.Name, visited map[*ir.Name]bool) bool {
 	if len(parents) == 0 {
-		// Standalone expression statement (result discarded).
-		return true
+		return rootSafe
 	}
 	par := parents[len(parents)-1]
 	rest := parents[:len(parents)-1]
@@ -181,11 +309,22 @@ func (p *Plan) exprUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, child ir.Node, 
 	switch par.Op() {
 	case ir.ODCL:
 		return true
-	case ir.OLEN, ir.OCAP, ir.OINDEX, ir.ODEREF, ir.ODOTPTR, ir.OEQ, ir.ONE, ir.OCLEAR, ir.OCLOSE:
+	case ir.OLEN, ir.OCAP, ir.OEQ, ir.ONE, ir.OCLEAR, ir.OCLOSE:
 		// Consuming the pointer/slice value directly does not escape it.
-		// (Exception: if child is the INDEX of OINDEX it's an int, still harmless;
-		// if child is X of OINDEX/ODEREF/ODOTPTR, dereferencing doesn't escape the base ptr.)
 		return true
+	case ir.OINDEX:
+		ix := par.(*ir.IndexExpr)
+		if ix.X != child {
+			return ix.X != nil && ix.X.Type() != nil && !ix.X.Type().IsMap()
+		}
+		return p.lvalueUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
+	case ir.ODEREF:
+		return p.lvalueUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
+	case ir.ODOTPTR:
+		if par.(*ir.SelectorExpr).X != child {
+			return false
+		}
+		return p.lvalueUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
 	case ir.OCOPY:
 		return true
 	case ir.ORANGE:
@@ -196,15 +335,15 @@ func (p *Plan) exprUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, child ir.Node, 
 		if sl.X != child {
 			return true // low/high/max index
 		}
-		return p.exprUseDoesNotEscape(fn, scope, par, rest, selfVar, visited)
+		return p.exprUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
 	case ir.OPAREN:
-		return p.exprUseDoesNotEscape(fn, scope, par, rest, selfVar, visited)
+		return p.exprUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
 	case ir.OCONVNOP:
 		c := par.(*ir.ConvExpr)
 		if c.Type() == nil || c.Type().IsUnsafePtr() || c.Type().Kind() == types.TUINTPTR {
 			return false
 		}
-		return p.exprUseDoesNotEscape(fn, scope, par, rest, selfVar, visited)
+		return p.exprUseDoesNotEscape(fn, scope, cfg, par, rest, rootSafe, selfVar, visited)
 	case ir.OAS:
 		as := par.(*ir.AssignStmt)
 		if as.X == child {
@@ -225,7 +364,7 @@ func (p *Plan) exprUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, child ir.Node, 
 			// Self-reassignment (e.g. buf = buf[n:]) stays within selfVar.
 			return true
 		}
-		return p.varUsesDoNotEscapeInNodes(fn, scope, dst.Canonical(), visited)
+		return p.varUsesDoNotEscapeInNodes(fn, scope, cfg, dst.Canonical(), visited)
 	case ir.OAS2:
 		al := par.(*ir.AssignListStmt)
 		for i, r := range al.Rhs {
@@ -243,7 +382,7 @@ func (p *Plan) exprUseDoesNotEscape(fn *ir.Func, scope ir.Nodes, child ir.Node, 
 				if dst.Canonical() == selfVar {
 					return true
 				}
-				return p.varUsesDoNotEscapeInNodes(fn, scope, dst.Canonical(), visited)
+				return p.varUsesDoNotEscapeInNodes(fn, scope, cfg, dst.Canonical(), visited)
 			}
 		}
 		for _, l := range al.Lhs {
@@ -392,11 +531,7 @@ func (p *Plan) analyzeFrameInteriorEscapes(info *FuncInfo, g *funcCFG, locals []
 			case *ir.AddrExpr:
 				if base := frameBaseVar(x.X); base != nil && isFrameVar[base] {
 					hasAddrUse[base] = true
-					if len(parents) == 0 {
-						if !safe {
-							mayEscape[base] = true
-						}
-					} else if !p.exprUseDoesNotEscape(fn, allStmts, x, parents, nil, make(map[*ir.Name]bool)) {
+					if !p.exprUseDoesNotEscape(fn, allStmts, g, x, parents, safe, nil, make(map[*ir.Name]bool)) {
 						mayEscape[base] = true
 					}
 				}
@@ -404,11 +539,7 @@ func (p *Plan) analyzeFrameInteriorEscapes(info *FuncInfo, g *funcCFG, locals []
 				if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() {
 					if base := frameBaseVar(x.X); base != nil && isFrameVar[base] {
 						hasAddrUse[base] = true
-						if len(parents) == 0 {
-							if !safe {
-								mayEscape[base] = true
-							}
-						} else if !p.exprUseDoesNotEscape(fn, allStmts, x, parents, nil, make(map[*ir.Name]bool)) {
+						if !p.exprUseDoesNotEscape(fn, allStmts, g, x, parents, safe, nil, make(map[*ir.Name]bool)) {
 							mayEscape[base] = true
 						}
 					}
@@ -437,7 +568,7 @@ func (p *Plan) analyzeFrameInteriorEscapes(info *FuncInfo, g *funcCFG, locals []
 				case *ir.AddrExpr:
 					if base := frameBaseVar(x.X); base != nil && isFrameVar[base] {
 						hasAddrUse[base] = true
-						if !p.exprUseDoesNotEscape(fn, allStmts, x, parents, nil, make(map[*ir.Name]bool)) {
+						if !p.exprUseDoesNotEscape(fn, allStmts, g, x, parents, true, nil, make(map[*ir.Name]bool)) {
 							mayEscape[base] = true
 						}
 					}
@@ -445,7 +576,7 @@ func (p *Plan) analyzeFrameInteriorEscapes(info *FuncInfo, g *funcCFG, locals []
 					if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() {
 						if base := frameBaseVar(x.X); base != nil && isFrameVar[base] {
 							hasAddrUse[base] = true
-							if !p.exprUseDoesNotEscape(fn, allStmts, x, parents, nil, make(map[*ir.Name]bool)) {
+							if !p.exprUseDoesNotEscape(fn, allStmts, g, x, parents, true, nil, make(map[*ir.Name]bool)) {
 								mayEscape[base] = true
 							}
 						}
@@ -462,46 +593,7 @@ func (p *Plan) analyzeFrameInteriorEscapes(info *FuncInfo, g *funcCFG, locals []
 			walkStmt(st, nil)
 		}
 
-		t := &bb.term
-		switch t.kind {
-		case termIO:
-			checkExprInTerm(t.ioRecv, true)
-			checkExprInTerm(t.ioBuf, true)
-		case termIfaceIO:
-			checkExprInTerm(t.ioRecv, false)
-			checkExprInTerm(t.ioBuf, false)
-		case termSync:
-			checkExprInTerm(t.syncRecv, true)
-		case termAccept:
-			checkExprInTerm(t.acceptRecv, t.acceptKind != acceptIface)
-		case termAwait:
-			for i, a := range t.awaitArgs {
-				safe := p.samePkgParamDoesNotEscape(t.awaitCallee, i)
-				checkExprInTerm(a, safe)
-			}
-		case termDynAwait:
-			checkExprInTerm(t.dynRecv, false)
-			checkExprInTerm(t.dynFun, false)
-			for _, a := range t.dynArgs {
-				checkExprInTerm(a, false)
-			}
-		case termChanSend:
-			checkExprInTerm(t.ch, true)
-			checkExprInTerm(t.val, false)
-		case termChanRecv:
-			checkExprInTerm(t.ch, true)
-		case termSelect:
-			for _, c := range t.selCases {
-				checkExprInTerm(c.ch, true)
-				checkExprInTerm(c.val, !c.isSend)
-			}
-		case termBranch:
-			checkExprInTerm(t.cond, true)
-		case termSleep:
-			checkExprInTerm(t.arg, true)
-		case termPanic:
-			checkExprInTerm(t.arg, false)
-		}
+		p.forEachTermExpr(bb, checkExprInTerm)
 	}
 
 	if info.NonEscapingAddrVars == nil {

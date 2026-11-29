@@ -1919,3 +1919,242 @@ func TestCoroV2ClosureSharingAndDeferredLoop(t *testing.T) {
 	runMode("coro_inline", "coro", "-d=coro=4")
 	runMode("coro_noinline", "coro", "-l -d=coro=4")
 }
+
+const helperAddressEscapeProgram = `package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+type box struct {
+	pad int
+	n   int
+}
+
+//go:noinline
+func firstElemNoInline(s []int) *int {
+	return &s[0]
+}
+
+func firstElemInlineable(s []int) *int {
+	return &s[0]
+}
+
+//go:noinline
+func fieldAddrHelper(b *box) *int {
+	return &b.n
+}
+
+//go:noinline
+func derefAddrHelper(p *int) *int {
+	return &*p
+}
+
+//go:noinline
+func nestedFieldAddrHelper(s []box) *int {
+	return &s[0].n
+}
+
+//go:noinline
+func nestedArraySliceHelper(s [][4]int) []int {
+	return s[0][:]
+}
+
+//go:noinline
+func ptrArrayDerefSliceHelper(p *[4]int) []int {
+	return (*p)[:]
+}
+
+//go:noinline
+func sliceElemEscapeNoInline(v int) *int {
+	var arr [4]int
+	arr[0] = v
+	runtime.Gosched()
+	return firstElemNoInline(arr[:])
+}
+
+//go:noinline
+func sliceElemEscapeInlineable(v int) *int {
+	var arr [4]int
+	arr[0] = v
+	runtime.Gosched()
+	return firstElemInlineable(arr[:])
+}
+
+//go:noinline
+func fieldAddrEscape(v int) *int {
+	var b box
+	b.n = v
+	runtime.Gosched()
+	return fieldAddrHelper(&b)
+}
+
+//go:noinline
+func derefAddrEscape(v int) *int {
+	x := v
+	runtime.Gosched()
+	return derefAddrHelper(&x)
+}
+
+//go:noinline
+func nestedFieldAddrEscape(v int) *int {
+	var arr [2]box
+	arr[0].n = v
+	runtime.Gosched()
+	return nestedFieldAddrHelper(arr[:])
+}
+
+//go:noinline
+func nestedArraySliceEscape(v int) []int {
+	var arr [2][4]int
+	arr[0][1] = v
+	runtime.Gosched()
+	return nestedArraySliceHelper(arr[:])
+}
+
+//go:noinline
+func ptrArrayDerefSliceEscape(v int) []int {
+	var arr [4]int
+	arr[2] = v
+	runtime.Gosched()
+	return ptrArrayDerefSliceHelper(&arr)
+}
+
+//go:noinline
+func chanSendAliasEscape(v int, ch chan *int) {
+	var arr [4]int
+	arr[0] = v
+	p := &arr[0]
+	runtime.Gosched()
+	ch <- p
+}
+
+//go:noinline
+func chanSendSubsliceEscape(v int, ch chan []int) {
+	var arr [4]int
+	arr[1] = v
+	runtime.Gosched()
+	ch <- arr[:][1:]
+}
+
+func main() {
+	const N = 64
+	for _, p := range []int{1, 2, 4} {
+		runtime.GOMAXPROCS(p)
+		p1 := make([]*int, N)
+		p2 := make([]*int, N)
+		p3 := make([]*int, N)
+		p4 := make([]*int, N)
+		p5 := make([]*int, N)
+		s6 := make([][]int, N)
+		s7 := make([][]int, N)
+		chP := make(chan *int, N)
+		chS := make(chan []int, N)
+		for i := range N {
+			p1[i] = sliceElemEscapeNoInline(1000 + i)
+			p2[i] = sliceElemEscapeInlineable(2000 + i)
+			p3[i] = fieldAddrEscape(3000 + i)
+			p4[i] = derefAddrEscape(4000 + i)
+			p5[i] = nestedFieldAddrEscape(5000 + i)
+			s6[i] = nestedArraySliceEscape(6000 + i)
+			s7[i] = ptrArrayDerefSliceEscape(7000 + i)
+			chanSendAliasEscape(8000+i, chP)
+			chanSendSubsliceEscape(9000+i, chS)
+		}
+		runtime.GC()
+		for i := range N {
+			if *p1[i] != 1000+i {
+				panic(fmt.Sprintf("p1[%d]=%d", i, *p1[i]))
+			}
+			if *p2[i] != 2000+i {
+				panic(fmt.Sprintf("p2[%d]=%d", i, *p2[i]))
+			}
+			if *p3[i] != 3000+i {
+				panic(fmt.Sprintf("p3[%d]=%d", i, *p3[i]))
+			}
+			if *p4[i] != 4000+i {
+				panic(fmt.Sprintf("p4[%d]=%d", i, *p4[i]))
+			}
+			if *p5[i] != 5000+i {
+				panic(fmt.Sprintf("p5[%d]=%d", i, *p5[i]))
+			}
+			if s6[i][1] != 6000+i {
+				panic(fmt.Sprintf("s6[%d]=%d", i, s6[i][1]))
+			}
+			if s7[i][2] != 7000+i {
+				panic(fmt.Sprintf("s7[%d]=%d", i, s7[i][2]))
+			}
+			if got := *(<-chP); got != 8000+i {
+				panic(fmt.Sprintf("chP[%d]=%d", i, got))
+			}
+			if got := (<-chS)[0]; got != 9000+i {
+				panic(fmt.Sprintf("chS[%d]=%d", i, got))
+			}
+		}
+		fmt.Println("ok")
+	}
+}
+`
+
+func TestCoroV2HelperAddressEscape(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(helperAddressEscapeProgram), 0644); err != nil {
+		t.Fatal(err)
+	}
+	goBin := testenv.GoToolPath(t)
+	want := "ok\nok\nok\n"
+
+	loweredFuncs := []string{
+		"sliceElemEscapeNoInline",
+		"sliceElemEscapeInlineable",
+		"fieldAddrEscape",
+		"derefAddrEscape",
+		"nestedFieldAddrEscape",
+		"nestedArraySliceEscape",
+		"ptrArrayDerefSliceEscape",
+		"chanSendAliasEscape",
+		"chanSendSubsliceEscape",
+	}
+
+	runMode := func(name, goexp, gcflags string) {
+		t.Run(name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+name)
+			args := []string{"build"}
+			if gcflags != "" {
+				args = append(args, "-gcflags="+gcflags)
+			}
+			args = append(args, "-o", bin, src)
+			cmd := exec.Command(goBin, args...)
+			cmd.Env = append(os.Environ(), "GOEXPERIMENT="+goexp)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			log := strings.ReplaceAll(string(out), "\r\n", "\n")
+			if goexp == "coro" {
+				for _, fn := range loweredFuncs {
+					if !strings.Contains(log, "coro: func=main."+fn+" effect=may-suspend status=lower") {
+						t.Fatalf("main.%s was not converted to a coroutine state machine:\n%s", fn, log)
+					}
+				}
+			}
+			runCmd := exec.Command(bin)
+			runCmd.Env = append(os.Environ(), "GOGC=1")
+			runOut, err := runCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run failed: %v\n%s", err, runOut)
+			}
+			if got := strings.ReplaceAll(string(runOut), "\r\n", "\n"); got != want {
+				t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", got, want)
+			}
+		})
+	}
+
+	runMode("nocoro_inline", "nocoro", "")
+	runMode("nocoro_noinline", "nocoro", "-l")
+	runMode("coro_inline", "coro", "-d=coro=4")
+	runMode("coro_noinline", "coro", "-l -d=coro=4")
+}
