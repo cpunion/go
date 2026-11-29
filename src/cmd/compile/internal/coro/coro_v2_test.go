@@ -1111,6 +1111,13 @@ import (
 )
 
 var trace int
+var sendDest, sendSecond chan int
+
+//go:noinline
+func chooseChan() chan int { trace = trace*10 + 1; return sendDest }
+
+//go:noinline
+func sendVal() int { runtime.Gosched(); trace = trace*10 + 2; sendDest = sendSecond; return 7 }
 
 //go:noinline
 func index() int { trace = trace*10 + 1; return 0 }
@@ -1200,11 +1207,46 @@ func caseR() string {
 	s := arr[first() : 1+suspendIndex()]
 	return fmt.Sprint("R len=", len(s), " t=", trace)
 }
+func caseS() string {
+	firstCh := make(chan int, 1)
+	sendSecond = make(chan int, 1)
+	sendDest, trace = firstCh, 0
+	chooseChan() <- sendVal()
+	got := 0
+	if len(firstCh) == 1 {
+		got = <-firstCh
+	}
+	return fmt.Sprint("S got=", got, " l1=", len(firstCh), " l2=", len(sendSecond), " t=", trace)
+}
+func caseT() string {
+	firstCh := make(chan int, 1)
+	sendSecond = make(chan int, 1)
+	sendDest, trace = firstCh, 0
+	select {
+	case chooseChan() <- sendVal():
+	default:
+	}
+	got := 0
+	if len(firstCh) == 1 {
+		got = <-firstCh
+	}
+	return fmt.Sprint("T got=", got, " l1=", len(firstCh), " l2=", len(sendSecond), " t=", trace)
+}
+func caseU() string {
+	ch := make(chan int, 1)
+	ch <- 5
+	j := 0
+	var ok [3]bool
+	select {
+	case j, ok[j] = <-ch:
+	}
+	return fmt.Sprint("U j=", j, " ok=", ok)
+}
 
 func main() {
 	for _, p := range []int{1, 2, 4} {
 		runtime.GOMAXPROCS(p)
-		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN, caseO, caseP, caseQ, caseR} {
+		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN, caseO, caseP, caseQ, caseR, caseS, caseT, caseU} {
 			fmt.Println(f())
 		}
 	}
@@ -1228,7 +1270,10 @@ N old=[7 0] s2=[0 0]
 O a=[7 0] x=8 t=123
 P x=7 y=8 t=123
 Q a=[7 0] x=8 t=4123
-R len=1 t=1212`
+R len=1 t=1212
+S got=7 l1=0 l2=0 t=12
+T got=7 l1=0 l2=0 t=12
+U j=5 ok=[true false false]`
 
 func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 	testenv.MustHaveGoBuild(t)
@@ -1242,7 +1287,8 @@ func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 
 	caseFuncs := []string{"caseA", "caseB", "caseC", "caseD", "caseE", "caseF", "caseG",
 		"caseH", "caseI", "caseJ", "caseK", "caseL", "caseM", "caseN", "caseO", "caseP", "caseQ", "caseR",
-		"pause", "pairL", "suspendIndex", "result", "pairL2"}
+		"caseS", "caseT", "caseU",
+		"pause", "pairL", "suspendIndex", "result", "pairL2", "sendVal"}
 
 	// inlined lists callees that must be inlined at the call sites under test.
 	// Under -d=coro=4, AnalyzePreserve keeps suspending callees such as pairS

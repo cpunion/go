@@ -544,17 +544,13 @@ func (rw *bodyRewriter) emitResumeEpilogue(bb *basicBlock, g *funcCFG, bbLabels 
 				}
 			}
 		case termSelect:
-			// Switch on f._selI to copy recv/ok and jump to chosen case body.
+			// Switch on f._selI to save ok flag (if needed) and jump to chosen
+			// case body, where LHS operands and writes run per Go spec.
 			var cases []*ir.CaseClause
 			for idx, c := range t.selCases {
 				var cBody ir.Nodes
-				if !c.isSend {
-					if c.dst != nil && c.elemTmp != nil {
-						cBody.Append(assignNode(pos, rw.rewriteNode(c.dst), rw.rewriteNode(c.elemTmp)))
-					}
-					if c.okDst != nil {
-						cBody.Append(assignNode(pos, rw.rewriteNode(c.okDst), fieldSel(pos, rw.fVar, g.selOKField)))
-					}
+				if !c.isSend && c.okTmp != nil {
+					cBody.Append(assignNode(pos, rw.rewriteNode(c.okTmp), fieldSel(pos, rw.fVar, g.selOKField)))
 				}
 				cBody.Append(ir.NewBranchStmt(pos, ir.OGOTO, bbLabels[c.bodyBB.id]))
 				cases = append(cases, ir.NewCaseStmt(pos, []ir.Node{ir.NewInt(pos, int64(idx))}, cBody))

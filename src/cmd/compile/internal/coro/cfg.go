@@ -44,6 +44,7 @@ type selCaseCFG struct {
 	dst     ir.Node  // for recv: LHS to assign received value (may be nil/blank)
 	okDst   ir.Node  // for recv: LHS for comma-ok bool (may be nil/blank)
 	elemTmp *ir.Name // pinned frame temp for send/recv element address
+	okTmp   *ir.Name // pinned frame temp for select recv comma-ok result
 	bodyBB  *basicBlock
 }
 
@@ -1352,14 +1353,19 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 
 		g.cur = condBB
 		okTmp := g.newTemp(pos, types.Types[types.TBOOL], false)
+		var valTmp *ir.Name
 		var valDst ir.Node
 		if rn.Key != nil && !ir.IsBlank(rn.Key) {
-			valDst = rn.Key
+			valTmp = g.newTemp(pos, xt.Elem(), false)
+			valDst = valTmp
 		}
 		g.emitChanRecv(pos, chTmp, valDst, okTmp)
 		g.terminate(blockTerm{kind: termBranch, pos: pos, cond: okTmp, thenBB: bodyBB, elseBB: afterBB})
 
 		g.cur = bodyBB
+		if valTmp != nil {
+			g.emitAssign(pos, g.snapshotLValue(rn.Key, false), valTmp)
+		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
 			g.terminate(blockTerm{kind: termGoto, pos: pos, target: postBB})
@@ -1382,12 +1388,13 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.terminate(blockTerm{kind: termBranch, pos: pos, cond: cond, thenBB: bodyBB, elseBB: afterBB})
 
 		g.cur = bodyBB
-		if rn.Key != nil && !ir.IsBlank(rn.Key) {
-			g.emitAssign(pos, rn.Key, idxTmp)
+		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		if dsts[0] != nil {
+			g.emitAssign(pos, dsts[0], idxTmp)
 		}
-		if rn.Value != nil && !ir.IsBlank(rn.Value) {
+		if dsts[1] != nil {
 			elem := typecheck.Expr(ir.NewIndexExpr(pos, seqTmp, idxTmp))
-			g.emitAssign(pos, rn.Value, elem)
+			g.emitAssign(pos, dsts[1], elem)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1461,11 +1468,12 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.terminate(blockTerm{kind: termGoto, pos: pos, target: runBodyBB})
 
 		g.cur = runBodyBB
-		if rn.Key != nil && !ir.IsBlank(rn.Key) {
-			g.emitAssign(pos, rn.Key, idxTmp)
+		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		if dsts[0] != nil {
+			g.emitAssign(pos, dsts[0], idxTmp)
 		}
-		if rn.Value != nil && !ir.IsBlank(rn.Value) {
-			g.emitAssign(pos, rn.Value, runeTmp)
+		if dsts[1] != nil {
+			g.emitAssign(pos, dsts[1], runeTmp)
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1498,14 +1506,15 @@ func (g *funcCFG) lowerRange(rn *ir.RangeStmt) {
 		g.terminate(blockTerm{kind: termBranch, pos: pos, cond: cond, thenBB: bodyBB, elseBB: afterBB})
 
 		g.cur = bodyBB
-		if rn.Key != nil && !ir.IsBlank(rn.Key) {
+		dsts := g.snapshotLValues([]ir.Node{rn.Key, rn.Value})
+		if dsts[0] != nil {
 			kptr := typecheck.ConvNop(keyField, types.NewPtr(xt.Key()))
-			g.emitAssign(pos, rn.Key, typecheck.Expr(ir.NewStarExpr(pos, kptr)))
+			g.emitAssign(pos, dsts[0], typecheck.Expr(ir.NewStarExpr(pos, kptr)))
 		}
-		if rn.Value != nil && !ir.IsBlank(rn.Value) {
+		if dsts[1] != nil {
 			elemField := typecheck.Expr(ir.NewSelectorExpr(pos, ir.OXDOT, itTmp, hiterT.Field(1).Sym))
 			vptr := typecheck.ConvNop(elemField, types.NewPtr(xt.Elem()))
-			g.emitAssign(pos, rn.Value, typecheck.Expr(ir.NewStarExpr(pos, vptr)))
+			g.emitAssign(pos, dsts[1], typecheck.Expr(ir.NewStarExpr(pos, vptr)))
 		}
 		g.lowerStmts(rn.Body)
 		if g.cur != nil {
@@ -1673,10 +1682,13 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 		g.lowerInit(cc.Comm)
 		switch comm := cc.Comm.(type) {
 		case *ir.SendStmt:
+			// Evaluate and save the channel expression before lowering the
+			// send value so any suspension or side effect in comm.Value cannot
+			// reorder or alter the target channel.
 			ch := g.flattenExpr(comm.Chan)
-			val := g.flattenExpr(comm.Value)
 			chTmp := g.newTemp(comm.Pos(), ch.Type(), false)
 			g.emitAssign(comm.Pos(), chTmp, ch)
+			val := g.flattenExpr(comm.Value)
 			elemTmp := g.newTemp(comm.Pos(), ch.Type().Elem(), true)
 			g.emitAssign(comm.Pos(), elemTmp, val)
 			sends = append(sends, selCaseCFG{
@@ -1720,13 +1732,14 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 			chTmp := g.newTemp(comm.Pos(), ch.Type(), false)
 			g.emitAssign(comm.Pos(), chTmp, ch)
 			var dst, okDst ir.Node
-			var elemTmp *ir.Name
+			var elemTmp, okTmp *ir.Name
 			if len(comm.Lhs) > 0 && !ir.IsBlank(comm.Lhs[0]) {
 				dst = comm.Lhs[0]
 				elemTmp = g.newTemp(comm.Pos(), ch.Type().Elem(), true)
 			}
 			if len(comm.Lhs) > 1 && !ir.IsBlank(comm.Lhs[1]) {
 				okDst = comm.Lhs[1]
+				okTmp = g.newTemp(comm.Pos(), types.Types[types.TBOOL], true)
 			}
 			recvs = append(recvs, selCaseCFG{
 				isSend:  false,
@@ -1734,6 +1747,7 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 				dst:     dst,
 				okDst:   okDst,
 				elemTmp: elemTmp,
+				okTmp:   okTmp,
 				bodyBB:  g.newBlock(),
 			})
 			recvClauses = append(recvClauses, cc)
@@ -1765,6 +1779,17 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 	// Emit each case body.
 	for i, c := range allCases {
 		g.cur = c.bodyBB
+		if !c.isSend && (c.dst != nil || c.okDst != nil) {
+			// Per Go spec, LHS operands of a select RecvStmt are evaluated
+			// only once that case is selected, left-to-right before writing.
+			dsts := g.snapshotLValues([]ir.Node{c.dst, c.okDst})
+			if dsts[0] != nil && c.elemTmp != nil {
+				g.emitAssign(caseClauses[i].Pos(), dsts[0], c.elemTmp)
+			}
+			if dsts[1] != nil && c.okTmp != nil {
+				g.emitAssign(caseClauses[i].Pos(), dsts[1], c.okTmp)
+			}
+		}
 		g.lowerStmts(caseClauses[i].Body)
 		if g.cur != nil {
 			g.terminate(blockTerm{kind: termGoto, pos: caseClauses[i].Pos(), target: afterBB})
