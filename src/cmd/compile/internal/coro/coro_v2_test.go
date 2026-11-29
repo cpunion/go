@@ -1099,3 +1099,142 @@ func main() {
 		})
 	}
 }
+
+// multiAssignProgram exercises Go's two-phase assignment semantics across
+// suspension points: phase 1 evaluates LHS index/indirection operands and the
+// RHS in the usual order; phase 2 performs the writes left to right.
+const multiAssignProgram = `package main
+
+import (
+	"fmt"
+	"runtime"
+)
+
+var trace int
+
+//go:noinline
+func index() int { trace = trace*10 + 1; return 0 }
+
+//go:noinline
+func key() int { trace = trace*10 + 3; return 9 }
+
+//go:noinline
+func pause() int { runtime.Gosched(); trace = trace*10 + 2; return 7 }
+
+// pair is inlinable and does not suspend by itself.
+func pair(v int) (int, int) { return 1, v }
+
+// pairS is inlinable and suspends inside its body.
+func pairS(v int) (int, int) { runtime.Gosched(); return 1, v }
+
+// pairL is a lowered callee reached through an await.
+//go:noinline
+func pairL(v int) (int, int) { runtime.Gosched(); return 1, v }
+
+func caseA() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = pair(pause()); return fmt.Sprint("A i=", i, " a=", a, " t=", trace) }
+func caseB() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = pair(pause()); return fmt.Sprint("B a=", a, " x=", x, " t=", trace) }
+func caseC() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = pairL(7); return fmt.Sprint("C i=", i, " a=", a) }
+func caseD() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = pairL(pause()); return fmt.Sprint("D a=", a, " x=", x, " t=", trace) }
+func caseE() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = pairS(pause()); return fmt.Sprint("E i=", i, " a=", a, " t=", trace) }
+func caseF() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = pairS(pause()); return fmt.Sprint("F a=", a, " x=", x, " t=", trace) }
+func caseG() string { trace = 0; i := 0; a := [3]int{}; i, a[i] = 1, pause(); return fmt.Sprint("G i=", i, " a=", a) }
+func caseH() string { trace = 0; x := 0; a := [3]int{}; a[index()], x = 1, pause(); return fmt.Sprint("H a=", a, " x=", x, " t=", trace) }
+func caseI() string { var x0, x1 int; p := &x0; p, *p = &x1, pause(); return fmt.Sprint("I x0=", x0, " x1=", x1) }
+func caseJ() string {
+	ch := make(chan int)
+	go func() { runtime.Gosched(); ch <- 5 }()
+	j := 0
+	var ok [3]bool
+	j, ok[j] = <-ch
+	return fmt.Sprint("J j=", j, " ok=", ok)
+}
+func caseK() string { trace = 0; a := [3]int{}; a[index()] = pause(); return fmt.Sprint("K a=", a, " t=", trace) }
+func caseL() string { trace = 0; x := 0; m := map[int]int{}; m[key()], x = pair(pause()); return fmt.Sprint("L m9=", m[9], " x=", x, " t=", trace) }
+func caseM() string { trace = 0; a := [3]int{}; a[index()] += pause(); return fmt.Sprint("M a=", a, " t=", trace) }
+func caseN() string { s := []int{0, 0}; old := s; s2 := []int{0, 0}; s, s[0] = s2, pause(); return fmt.Sprint("N old=", old, " s2=", s2) }
+
+func main() {
+	for _, p := range []int{1, 2, 4} {
+		runtime.GOMAXPROCS(p)
+		for _, f := range []func() string{caseA, caseB, caseC, caseD, caseE, caseF, caseG, caseH, caseI, caseJ, caseK, caseL, caseM, caseN} {
+			fmt.Println(f())
+		}
+	}
+}
+`
+
+const multiAssignWant = `A i=1 a=[7 0 0] t=2
+B a=[1 0 0] x=7 t=12
+C i=1 a=[7 0 0]
+D a=[1 0 0] x=7 t=12
+E i=1 a=[7 0 0] t=2
+F a=[1 0 0] x=7 t=12
+G i=1 a=[7 0 0]
+H a=[1 0 0] x=7 t=12
+I x0=7 x1=0
+J j=5 ok=[true false false]
+K a=[7 0 0] t=12
+L m9=1 x=7 t=32
+M a=[7 0 0] t=12
+N old=[7 0] s2=[0 0]`
+
+func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(multiAssignProgram), 0644); err != nil {
+		t.Fatal(err)
+	}
+	goBin := testenv.GoToolPath(t)
+	want := strings.Repeat(multiAssignWant+"\n", 3)
+
+	caseFuncs := []string{"caseA", "caseB", "caseC", "caseD", "caseE", "caseF", "caseG",
+		"caseH", "caseI", "caseJ", "caseK", "caseL", "caseM", "caseN", "pause", "pairL"}
+
+	// inlined lists callees that must be inlined at the call sites under test.
+	// Under -d=coro=4, AnalyzePreserve keeps suspending callees such as pairS
+	// out of line so they are awaited; pair (non-suspending, with a suspending
+	// argument) is inlined and exercises the inlined OAS2FUNC path.
+	runMode := func(name, goexp, gcflags string, inlined []string) {
+		t.Run(name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+name)
+			args := []string{"build"}
+			if gcflags != "" {
+				args = append(args, "-gcflags="+gcflags)
+			}
+			args = append(args, "-o", bin, src)
+			cmd := exec.Command(goBin, args...)
+			cmd.Env = append(os.Environ(), "GOEXPERIMENT="+goexp)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			log := strings.ReplaceAll(string(out), "\r\n", "\n")
+			if goexp == "coro" {
+				// Every function under test must actually be converted.
+				for _, fn := range caseFuncs {
+					if !strings.Contains(log, "coro: func=main."+fn+" effect=may-suspend status=lower") {
+						t.Fatalf("main.%s was not converted to a coroutine state machine:\n%s", fn, log)
+					}
+				}
+			}
+			for _, callee := range inlined {
+				if !strings.Contains(log, "inlining call to "+callee+"\n") {
+					t.Fatalf("expected %s to be inlined:\n%s", callee, log)
+				}
+			}
+			runOut, err := exec.Command(bin).CombinedOutput()
+			if err != nil {
+				t.Fatalf("run failed: %v\n%s", err, runOut)
+			}
+			if got := strings.ReplaceAll(string(runOut), "\r\n", "\n"); got != want {
+				t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", got, want)
+			}
+		})
+	}
+
+	runMode("nocoro_inline", "nocoro", "-m", []string{"pair", "pairS"})
+	runMode("nocoro_noinline", "nocoro", "-l", nil)
+	runMode("coro_inline", "coro", "-m -d=coro=4", []string{"pair"})
+	runMode("coro_noinline", "coro", "-l -d=coro=4", nil)
+}

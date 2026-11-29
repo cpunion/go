@@ -652,11 +652,12 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 	case ir.OAS:
 		as := n.(*ir.AssignStmt)
 		if as.Y != nil && as.Y.Op() == ir.ORECV {
-			ch := g.flattenExpr(as.Y.(*ir.UnaryExpr).X)
+			// Phase 1: LHS operands, then the receive.
 			var dst ir.Node
 			if !ir.IsBlank(as.X) {
-				dst = g.flattenLValue(as.X)
+				dst = g.snapshotLValue(as.X, false)
 			}
+			ch := g.flattenExpr(as.Y.(*ir.UnaryExpr).X)
 			g.emitChanRecv(as.Pos(), ch, dst, nil)
 			return
 		}
@@ -665,14 +666,14 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			if g.isMultiLowerCall(call) {
 				var dst ir.Node
 				if !ir.IsBlank(as.X) {
-					dst = g.flattenLValue(as.X)
+					dst = g.snapshotLValue(as.X, false)
 				}
 				g.lowerMultiCall(as.Pos(), call, []ir.Node{dst})
 				return
 			}
 		}
 		if g.exprHasSuspend(as.X) || g.exprHasSuspend(as.Y) {
-			lhs := g.flattenLValue(as.X)
+			lhs := g.snapshotLValue(as.X, false)
 			rhs := g.flattenExpr(as.Y)
 			g.emitAssign(as.Pos(), lhs, rhs)
 			return
@@ -683,7 +684,7 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 	case ir.OASOP:
 		ao := n.(*ir.AssignOpStmt)
 		if g.exprHasSuspend(ao.X) || g.exprHasSuspend(ao.Y) {
-			lhs := g.flattenLValue(ao.X)
+			lhs := g.snapshotLValue(ao.X, false)
 			rhs := g.flattenExpr(ao.Y)
 			ao2 := ir.NewAssignOpStmt(ao.Pos(), ao.AsOp, lhs, rhs)
 			ao2.IncDec = ao.IncDec
@@ -697,13 +698,15 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 	case ir.OAS2RECV:
 		al := n.(*ir.AssignListStmt)
 		recv := al.Rhs[0].(*ir.UnaryExpr)
+		// Phase 1: LHS operands (in order), then the receive.
+		dsts := g.snapshotLValues(al.Lhs)
 		ch := g.flattenExpr(recv.X)
 		var dst, okDst ir.Node
-		if len(al.Lhs) > 0 && !ir.IsBlank(al.Lhs[0]) {
-			dst = g.flattenLValue(al.Lhs[0])
+		if len(dsts) > 0 {
+			dst = dsts[0]
 		}
-		if len(al.Lhs) > 1 && !ir.IsBlank(al.Lhs[1]) {
-			okDst = g.flattenLValue(al.Lhs[1])
+		if len(dsts) > 1 {
+			okDst = dsts[1]
 		}
 		g.emitChanRecv(al.Pos(), ch, dst, okDst)
 		return
@@ -717,29 +720,37 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 		return
 
 	case ir.OAS2FUNC:
+		// Go assignments run in two phases: (1) evaluate LHS index/indirection
+		// operands and the RHS in the usual order, then (2) perform the writes
+		// left to right. Snapshot every lvalue before lowering the call so a
+		// suspension (or an earlier write such as `i` in `i, a[i] = f()`) cannot
+		// change which location a later LHS designates.
 		al := n.(*ir.AssignListStmt)
 		if ic, ok := al.Rhs[0].(*ir.InlinedCallExpr); ok && g.nodeHasSuspend(ic) {
+			dsts := g.snapshotLValues(al.Lhs)
 			g.lowerInit(ic)
 			g.lowerStmts(ic.Body)
-			for i, l := range al.Lhs {
-				if !ir.IsBlank(l) && i < len(ic.ReturnVars) {
-					g.emitAssign(al.Pos(), g.flattenLValue(l), g.flattenExpr(ic.ReturnVars[i]))
+			// Phase 2: ReturnVars are fresh inliner locals that no lvalue of
+			// this statement can alias, so write them left to right.
+			for i, d := range dsts {
+				if d != nil && i < len(ic.ReturnVars) {
+					g.emitAssign(al.Pos(), d, g.flattenExpr(ic.ReturnVars[i]))
 				}
 			}
 			return
 		}
 		call, ok := al.Rhs[0].(*ir.CallExpr)
 		if ok && g.isMultiLowerCall(call) {
-			dsts := make([]ir.Node, len(al.Lhs))
-			for i, l := range al.Lhs {
-				if !ir.IsBlank(l) {
-					dsts[i] = g.flattenLValue(l)
-				}
-			}
+			dsts := g.snapshotLValues(al.Lhs)
 			g.lowerMultiCall(al.Pos(), call, dsts)
 			return
 		}
 		if g.exprHasSuspend(al.Rhs[0]) {
+			for i, d := range g.snapshotLValues(al.Lhs) {
+				if d != nil {
+					al.Lhs[i] = d
+				}
+			}
 			al.Rhs[0] = g.flattenExpr(al.Rhs[0])
 		}
 		g.emit(al)
@@ -751,9 +762,9 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			g.emit(al)
 			return
 		}
-		for i, l := range al.Lhs {
-			if !ir.IsBlank(l) {
-				al.Lhs[i] = g.flattenLValue(l)
+		for i, d := range g.snapshotLValues(al.Lhs) {
+			if d != nil {
+				al.Lhs[i] = d
 			}
 		}
 		dt := al.Rhs[0].(*ir.TypeAssertExpr)
@@ -767,9 +778,9 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			g.emit(al)
 			return
 		}
-		for i, l := range al.Lhs {
-			if !ir.IsBlank(l) {
-				al.Lhs[i] = g.flattenLValue(l)
+		for i, d := range g.snapshotLValues(al.Lhs) {
+			if d != nil {
+				al.Lhs[i] = d
 			}
 		}
 		idx := al.Rhs[0].(*ir.IndexExpr)
@@ -799,7 +810,9 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			g.emit(al)
 			return
 		}
-		// Evaluate RHS expressions left-to-right into temps, then assign to LHS.
+		// Phase 1: LHS index/indirection operands, then RHS expressions left to
+		// right into temps. Phase 2: write LHS left to right.
+		dsts := g.snapshotLValues(al.Lhs)
 		tmps := make([]ir.Node, len(al.Rhs))
 		for i, r := range al.Rhs {
 			fe := g.flattenExpr(r)
@@ -807,9 +820,9 @@ func (g *funcCFG) lowerStmt(n ir.Node, label *types.Sym) {
 			g.emitAssign(al.Pos(), tmp, fe)
 			tmps[i] = tmp
 		}
-		for i, l := range al.Lhs {
-			if !ir.IsBlank(l) && i < len(tmps) {
-				g.emitAssign(al.Pos(), g.flattenLValue(l), tmps[i])
+		for i, d := range dsts {
+			if d != nil && i < len(tmps) {
+				g.emitAssign(al.Pos(), d, tmps[i])
 			}
 		}
 		return
@@ -1701,6 +1714,97 @@ func (g *funcCFG) lowerSelect(sel *ir.SelectStmt) {
 		}
 	}
 	g.cur = afterBB
+}
+
+// snapshotLValue performs phase 1 of a Go assignment for lvalue n (see the
+// "Assignment statements" section of the spec): the operands of index
+// expressions and pointer indirections on the left are evaluated now, in the
+// usual order, before the right-hand side. The returned lvalue only refers to
+// temps, constants, and addressable variables, so later RHS evaluation
+// (including suspension) and earlier phase-2 writes of the same statement
+// cannot change which location it designates.
+//
+// When copyNames is false, plain variable operands are left in place and only
+// operands containing calls or receives are spilled; this matches gc's order
+// pass for single-value assignments. Multi-value assignments use
+// copyNames=true so that `i, a[i] = f()` indexes a with the value of i from
+// before the statement.
+func (g *funcCFG) snapshotLValue(n ir.Node, copyNames bool) ir.Node {
+	if n == nil || ir.IsBlank(n) {
+		return n
+	}
+	g.lowerInit(n)
+	switch x := n.(type) {
+	case *ir.Name:
+		return x
+	case *ir.ParenExpr:
+		return g.snapshotLValue(x.X, copyNames)
+	case *ir.IndexExpr:
+		if x.Op() == ir.OINDEX && x.X.Type().IsArray() {
+			x.X = g.snapshotLValue(x.X, copyNames)
+		} else {
+			x.X = g.snapshotOperand(x.X, copyNames)
+		}
+		x.Index = g.snapshotOperand(x.Index, copyNames)
+		return x
+	case *ir.StarExpr:
+		x.X = g.snapshotOperand(x.X, copyNames)
+		return x
+	case *ir.SelectorExpr:
+		if x.Op() == ir.ODOTPTR {
+			x.X = g.snapshotOperand(x.X, copyNames)
+		} else {
+			x.X = g.snapshotLValue(x.X, copyNames)
+		}
+		return x
+	}
+	return g.flattenLValue(n)
+}
+
+// snapshotOperand evaluates an lvalue operand (index, map key, slice/map
+// base, or pointer) into a temp. Constants are left in place, and plain
+// variables are left in place unless copyNames is set.
+func (g *funcCFG) snapshotOperand(n ir.Node, copyNames bool) ir.Node {
+	fe := g.flattenExpr(n)
+	if fe == nil {
+		return fe
+	}
+	switch fe.Op() {
+	case ir.OLITERAL, ir.ONIL:
+		return fe
+	case ir.ONAME:
+		if !copyNames {
+			return fe
+		}
+		if nm := fe.(*ir.Name); nm.Class == ir.PFUNC {
+			return fe
+		}
+	default:
+		if !copyNames && !ir.Any(fe, func(m ir.Node) bool {
+			switch m.Op() {
+			case ir.OCALLFUNC, ir.OCALLMETH, ir.OCALLINTER, ir.OINLCALL, ir.ORECV:
+				return true
+			}
+			return false
+		}) {
+			return fe
+		}
+	}
+	tmp := g.newTemp(n.Pos(), fe.Type(), false)
+	g.emitAssign(n.Pos(), tmp, fe)
+	return tmp
+}
+
+// snapshotLValues applies snapshotLValue to each lvalue in order. Blank (or
+// nil) entries are returned as nil.
+func (g *funcCFG) snapshotLValues(lhs []ir.Node) []ir.Node {
+	dsts := make([]ir.Node, len(lhs))
+	for i, l := range lhs {
+		if l != nil && !ir.IsBlank(l) {
+			dsts[i] = g.snapshotLValue(l, true)
+		}
+	}
+	return dsts
 }
 
 func (g *funcCFG) flattenLValue(n ir.Node) ir.Node {
