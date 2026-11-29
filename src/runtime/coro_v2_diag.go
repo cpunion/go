@@ -224,11 +224,18 @@ func coroRecordPanicChain(task *coroTask, pb *coroPanicState) {
 	pb.tracePCs = pcs
 }
 
+var coroPanicTraceActive atomic.Int32
+
 func coroClearPanicTrace(goid uint64) {
+	if coroPanicTraceActive.Load() == 0 {
+		return
+	}
 	for i := range coroPanicTraces {
 		if coroPanicTraces[i].goid.Load() == goid {
 			coroPanicTraces[i].n.Store(0)
-			coroPanicTraces[i].goid.Store(0)
+			if coroPanicTraces[i].goid.Swap(0) != 0 {
+				coroPanicTraceActive.Add(-1)
+			}
 		}
 	}
 }
@@ -239,7 +246,9 @@ func coroPublishPanicTrace(goid uint64, pcs []uintptr) {
 	}
 	coroClearPanicTrace(goid)
 	slot := &coroPanicTraces[coroPanicTraceSeq.Add(1)&(coroPanicTraceSlots-1)]
-	slot.goid.Store(0)
+	if slot.goid.Swap(0) != 0 {
+		coroPanicTraceActive.Add(-1)
+	}
 	n := len(pcs)
 	if n > coroMaxTraceFrames {
 		n = coroMaxTraceFrames
@@ -248,6 +257,7 @@ func coroPublishPanicTrace(goid uint64, pcs []uintptr) {
 		slot.pcs[i] = pcs[i]
 	}
 	slot.n.Store(uint32(n))
+	coroPanicTraceActive.Add(1)
 	slot.goid.Store(goid)
 }
 

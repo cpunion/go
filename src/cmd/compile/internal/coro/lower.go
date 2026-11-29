@@ -48,7 +48,7 @@ func (p *Plan) lowerAll() (int, int, []string) {
 	cfgs := make(map[*FuncInfo]*funcCFG, len(lowered))
 	for _, info := range lowered {
 		g := buildCFG(p, info)
-		buildFrame(info, g)
+		buildFrame(p, info, g)
 		cfgs[info] = g
 	}
 
@@ -297,6 +297,9 @@ func (p *Plan) emitResumeBody(info *FuncInfo, g *funcCFG, deadClo map[*ir.Func]b
 			if i < len(info.CapByRef) && info.CapByRef[i] {
 				rw.byRefCaps[cv.Canonical()] = info.CapFields[i]
 			}
+		}
+		for nm, fld := range info.BoxedVars {
+			rw.byRefCaps[nm] = fld
 		}
 
 		// Create block labels.
@@ -571,6 +574,11 @@ func (rw *bodyRewriter) emitResumeEpilogue(bb *basicBlock, g *funcCFG, bbLabels 
 	}
 }
 
+func (rw *bodyRewriter) emitBoxInit(pos src.XPos, fld *types.Field) ir.Node {
+	obj := typecheck.Expr(ir.NewUnaryExpr(pos, ir.ONEW, ir.TypeNode(fld.Type.Elem())))
+	return assignNode(pos, fieldSel(pos, rw.fVar, fld), obj)
+}
+
 func (rw *bodyRewriter) emitStmt(stmt ir.Node) {
 	if stmt == nil {
 		return
@@ -578,10 +586,15 @@ func (rw *bodyRewriter) emitStmt(stmt ir.Node) {
 	switch stmt.Op() {
 	case ir.ODCL:
 		dcl := stmt.(*ir.Decl)
-		if rw.info.VarFields[dcl.X.Canonical()] != nil {
+		c := dcl.X.Canonical()
+		if fld := rw.info.BoxedVars[c]; fld != nil {
+			rw.rf.Body.Append(rw.emitBoxInit(dcl.Pos(), fld))
+			return
+		}
+		if rw.info.VarFields[c] != nil {
 			return // frame-resident; no stack ODCL needed
 		}
-		dcl.X = rw.mapStackLocal(dcl.X.Canonical())
+		dcl.X = rw.mapStackLocal(c)
 		rw.rf.Body.Append(dcl)
 		return
 	case ir.OGO:
@@ -631,7 +644,7 @@ func unwrapGoDeferCall(call *ir.CallExpr) *ir.CallExpr {
 		return call
 	}
 	inner, ok := wfn.Body[0].(*ir.CallExpr)
-	if !ok {
+	if !ok || inner.Fun == nil || (inner.Op() != ir.OCALLFUNC && inner.Op() != ir.OCALLMETH && inner.Op() != ir.OCALLINTER) {
 		return call
 	}
 	capMap := make(map[*ir.Name]ir.Node, len(wfn.ClosureVars))
@@ -673,7 +686,7 @@ func (rw *bodyRewriter) emitGoStmt(goSt *ir.GoDeferStmt) {
 	// 1. Direct static lowered callee (function, method, or direct closure literal).
 	if callee := rw.g.isLoweredCallee(call); callee != nil {
 		calleeInfo := rw.plan.Lowered[callee]
-		args := rw.rewriteCalleeArgs(call, callee)
+		args := rw.rewriteCalleeArgs(call, callee, false)
 		frameVar := newLocal(rw.rf, pos, fmt.Sprintf(".sf%d", rw.tmpSeq), types.Types[types.TUNSAFEPTR])
 		resVar := newLocal(rw.rf, pos, fmt.Sprintf(".sr%d", rw.tmpSeq), calleeInfo.FactoryFn.Type().Results()[1].Type)
 		rw.tmpSeq++
@@ -811,7 +824,7 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 	// 1. Lowered coroutine callee (including suspending deferred closure literal!).
 	if callee := rw.g.isLoweredCallee(call); callee != nil {
 		calleeInfo := rw.plan.Lowered[callee]
-		args := rw.rewriteCalleeArgs(call, callee)
+		args := rw.rewriteCalleeArgs(call, callee, rw.plan.deferCoroDoesNotLeakByRef(callee))
 		frameVar := newLocal(rw.rf, pos, fmt.Sprintf(".df%d", rw.tmpSeq), types.Types[types.TUNSAFEPTR])
 		resVar := newLocal(rw.rf, pos, fmt.Sprintf(".dr%d", rw.tmpSeq), calleeInfo.FactoryFn.Type().Results()[1].Type)
 		rw.tmpSeq++
@@ -837,6 +850,78 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 			rw.rf.Body.Append(assignNode(pos, tmp, ra))
 			evalArgs = append(evalArgs, tmp)
 		}
+		// Snapshot any loop-boxed outer vars captured by origClo at defer site
+		// so subsequent iterations' f._box = new(T) do not overwrite earlier defers.
+		boxedTemps := make(map[*ir.Name]*ir.Name)
+		for _, cv := range origClo.ClosureVars {
+			if cv.Outer != nil && cv.Outer.Curfn == rw.info.Orig {
+				oc := cv.Outer.Canonical()
+				if fld := rw.info.BoxedVars[oc]; fld != nil {
+					if _, exists := boxedTemps[oc]; !exists {
+						ptmp := newLocal(rw.rf, pos, fmt.Sprintf(".db%d", rw.tmpSeq), fld.Type)
+						rw.tmpSeq++
+						rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, ptmp)))
+						rw.rf.Body.Append(assignNode(pos, ptmp, fieldSel(pos, rw.fVar, fld)))
+						boxedTemps[oc] = ptmp
+					}
+				}
+			}
+		}
+		// Fast path: zero-closure static defer function when origClo takes no
+		// args, has no loop-boxed snapshots, has no deeper nested closures, and
+		// captures only frame-resident variables. Passes ctx via coroDefer1.
+		canStatic := len(call.Args) == 0 && len(boxedTemps) == 0 && !isGoDeferWrapper(origClo)
+		if canStatic {
+			for _, cv := range origClo.ClosureVars {
+				if cv.Outer == nil || cv.Outer.Curfn != rw.info.Orig || rw.info.VarFields[cv.Outer.Canonical()] == nil {
+					canStatic = false
+					break
+				}
+			}
+		}
+		if canStatic {
+			ir.VisitList(origClo.Body, func(n ir.Node) {
+				if _, ok := n.(*ir.ClosureExpr); ok {
+					canStatic = false
+				}
+			})
+		}
+		if canStatic {
+			rw.plan.deferFnSeq++
+			dsym := types.LocalPkg.Lookup(fmt.Sprintf("%s.coro.defer%d", rw.info.Orig.Sym().Name, rw.plan.deferFnSeq))
+			dSig := types.NewSignature(nil, []*types.Field{
+				types.NewField(pos, types.LocalPkg.Lookup("ctx"), types.Types[types.TUNSAFEPTR]),
+			}, nil)
+			dfn := ir.NewFunc(pos, pos, dsym, dSig)
+			if rw.info.Orig.Dupok() {
+				dfn.SetDupok(true)
+			}
+			typecheck.DeclFunc(dfn)
+			ir.WithFunc(dfn, func() {
+				dCtx := dSig.Params()[0].Nname.(*ir.Name)
+				fptrType := types.NewPtr(rw.info.FrameType)
+				dF := newLocal(dfn, pos, ".f", fptrType)
+				dfn.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, dF)))
+				dfn.Body.Append(assignNode(pos, dF, typecheck.ConvNop(dCtx, fptrType)))
+				cloRW := &nestedClosureRewriter{
+					parentRW:    rw,
+					clo:         dfn,
+					ctxCap:      dCtx,
+					fCap:        dF,
+					paramMap:    make(map[*ir.Name]ir.Node),
+					localMap:    make(map[*ir.Name]*ir.Name),
+					rewriteRecv: true,
+				}
+				for _, s := range origClo.Body {
+					dfn.Body.Append(typecheck.Stmt(cloRW.rewrite(s)))
+				}
+				typecheck.Stmts(dfn.Body)
+			})
+			typecheck.FinishFuncBody()
+			dc := typecheck.Call(pos, typecheck.LookupRuntime("coroDefer1"), []ir.Node{rw.ctxVar, dfn.Nname, rw.ctxVar}, false)
+			rw.rf.Body.Append(typecheck.Stmt(dc))
+			return
+		}
 		rw.tmpSeq++
 		thunk := rw.makeZeroArgThunk(pos, func(clo *ir.Func) {
 			ctxCap := ir.NewClosureVar(pos, clo, rw.ctxVar)
@@ -848,6 +933,10 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 					paramMap[p.Nname.(*ir.Name).Canonical()] = ir.NewClosureVar(pos, clo, evalArgs[i])
 				}
 			}
+			boxedCaps := make(map[*ir.Name]*ir.Name, len(boxedTemps))
+			for oc, ptmp := range boxedTemps {
+				boxedCaps[oc] = ir.NewClosureVar(pos, clo, ptmp)
+			}
 			// Rebind captures from outer lowered func to fCap.<field>.
 			cloRW := &nestedClosureRewriter{
 				parentRW:    rw,
@@ -855,8 +944,9 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 				ctxCap:      ctxCap,
 				fCap:        fCap,
 				paramMap:    paramMap,
+				boxedCaps:   boxedCaps,
 				localMap:    make(map[*ir.Name]*ir.Name),
-				rewriteRecv: true,
+				rewriteRecv: !isGoDeferWrapper(origClo),
 			}
 			for _, s := range origClo.Body {
 				clo.Body.Append(typecheck.Stmt(cloRW.rewrite(s)))
@@ -869,6 +959,45 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 
 	// 3. Plain function/method/interface call: evaluate receiver & args now, wrap in thunk, push coroDefer.
 	rwCall := rw.rewriteNode(call).(*ir.CallExpr)
+
+	// 3a. Fast path: zero-arg, zero-result `defer f()` (e.g. `defer cancel()`) —
+	// pass f directly to runtime.coroDefer with zero closure allocation!
+	if len(rwCall.Args) == 0 && !rwCall.IsDDD && rwCall.Op() == ir.OCALLFUNC &&
+		rwCall.Fun != nil && rwCall.Fun.Type() != nil &&
+		rwCall.Fun.Type().NumParams() == 0 && rwCall.Fun.Type().NumResults() == 0 {
+		ftmp := newLocal(rw.rf, pos, fmt.Sprintf(".df%d", rw.tmpSeq), rwCall.Fun.Type())
+		rw.tmpSeq++
+		rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, ftmp)))
+		rw.rf.Body.Append(assignNode(pos, ftmp, rwCall.Fun))
+		dc := typecheck.Call(pos, typecheck.LookupRuntime("coroDefer"), []ir.Node{rw.ctxVar, ftmp}, false)
+		rw.rf.Body.Append(typecheck.Stmt(dc))
+		return
+	}
+
+	// 3b. Fast path: zero-arg pointer-receiver method `defer x.M()` (e.g.
+	// `defer mu.Unlock()`, `defer wg.Done()`, `defer conn.Close()`) — use a
+	// cached static adapter `func(p unsafe.Pointer) { (*T)(p).M() }` with
+	// runtime.coroDefer1 for zero closure allocation!
+	if len(rwCall.Args) == 0 && !rwCall.IsDDD && rwCall.Op() == ir.OCALLMETH {
+		if sel, ok := rwCall.Fun.(*ir.SelectorExpr); ok && sel.Op() == ir.ODOTMETH &&
+			sel.X != nil && sel.X.Type() != nil && sel.X.Type().IsPtr() && !sel.X.Type().HasShape() &&
+			sel.Selection != nil && sel.Selection.Type != nil && sel.Selection.Type.Recv() != nil &&
+			sel.Selection.Type.Recv().Type.IsPtr() {
+			rtmp := newLocal(rw.rf, pos, fmt.Sprintf(".dr%d", rw.tmpSeq), sel.X.Type())
+			rw.tmpSeq++
+			rw.rf.Body.Append(typecheck.Stmt(ir.NewDecl(pos, ir.ODCL, rtmp)))
+			rw.rf.Body.Append(assignNode(pos, rtmp, sel.X))
+			adp := rw.plan.getOrMakeDeferMethAdapter(pos, sel)
+			dc := typecheck.Call(pos, typecheck.LookupRuntime("coroDefer1"), []ir.Node{
+				rw.ctxVar,
+				adp.Nname,
+				typecheck.ConvNop(rtmp, types.Types[types.TUNSAFEPTR]),
+			}, false)
+			rw.rf.Body.Append(typecheck.Stmt(dc))
+			return
+		}
+	}
+
 	var evalArgs []*ir.Name
 	for i, a := range rwCall.Args {
 		tmp := newLocal(rw.rf, pos, fmt.Sprintf(".da%d_%d", rw.tmpSeq, i), a.Type())
@@ -918,6 +1047,37 @@ func (rw *bodyRewriter) emitDeferStmt(defSt *ir.GoDeferStmt) {
 	rw.rf.Body.Append(typecheck.Stmt(dc))
 }
 
+func (p *Plan) getOrMakeDeferMethAdapter(pos src.XPos, sel *ir.SelectorExpr) *ir.Func {
+	if p.deferMethAdps == nil {
+		p.deferMethAdps = make(map[deferMethKey]*ir.Func)
+	}
+	key := deferMethKey{recv: sel.X.Type(), sel: sel.Sel}
+	if fn, ok := p.deferMethAdps[key]; ok {
+		return fn
+	}
+	p.deferFnSeq++
+	sym := types.LocalPkg.Lookup(fmt.Sprintf(".coro.defermeth%d", p.deferFnSeq))
+	sig := types.NewSignature(nil, []*types.Field{
+		types.NewField(pos, types.LocalPkg.Lookup("p"), types.Types[types.TUNSAFEPTR]),
+	}, nil)
+	fn := ir.NewFunc(pos, pos, sym, sig)
+	typecheck.DeclFunc(fn)
+	ir.WithFunc(fn, func() {
+		pParam := sig.Params()[0].Nname.(*ir.Name)
+		recv := typecheck.ConvNop(pParam, sel.X.Type())
+		selCopy := ir.NewSelectorExpr(pos, ir.ODOTMETH, recv, sel.Sel)
+		selCopy.Selection = sel.Selection
+		selCopy.SetType(sel.Type())
+		selCopy.SetTypecheck(1)
+		ce := typecheck.Call(pos, selCopy, nil, false)
+		fn.Body.Append(typecheck.Stmt(ce))
+		typecheck.Stmts(fn.Body)
+	})
+	typecheck.FinishFuncBody()
+	p.deferMethAdps[key] = fn
+	return fn
+}
+
 func (rw *bodyRewriter) makeZeroArgThunk(pos src.XPos, build func(clo *ir.Func)) *ir.ClosureExpr {
 	sig := types.NewSignature(nil, nil, nil)
 	clo := ir.NewClosureFunc(pos, pos, ir.OCLOSURE, sig, rw.info.Orig, rw.plan.Pkg, 1000+rw.tmpSeq)
@@ -931,7 +1091,7 @@ func (rw *bodyRewriter) makeZeroArgThunk(pos src.XPos, build func(clo *ir.Func))
 	return clo.OClosure
 }
 
-func (rw *bodyRewriter) rewriteCalleeArgs(call *ir.CallExpr, callee *ir.Func) []ir.Node {
+func (rw *bodyRewriter) rewriteCalleeArgs(call *ir.CallExpr, callee *ir.Func, safeFrameScoped bool) []ir.Node {
 	var args []ir.Node
 	calleeInfo := rw.plan.Lowered[callee]
 	if clo, ok := call.Fun.(*ir.ClosureExpr); ok && clo.Func == callee {
@@ -939,7 +1099,7 @@ func (rw *bodyRewriter) rewriteCalleeArgs(call *ir.CallExpr, callee *ir.Func) []
 			outer := cv.Outer
 			var arg ir.Node = rw.rewriteNode(outer)
 			if calleeInfo != nil && i < len(calleeInfo.CapByRef) && calleeInfo.CapByRef[i] {
-				if outer != nil {
+				if outer != nil && !safeFrameScoped {
 					c := outer.Canonical()
 					if rw.info.VarFields[c] != nil {
 						if _, isByRef := rw.byRefCaps[c]; !isByRef {
@@ -1374,7 +1534,7 @@ func frameBaseVar(n ir.Node) *ir.Name {
 
 func (rw *bodyRewriter) markFrameInteriorAddr(x ir.Node) {
 	if base := frameBaseVar(x); base != nil && rw.info.VarFields[base] != nil {
-		if _, isByRef := rw.byRefCaps[base]; !isByRef && !rw.g.internalTemps[base] {
+		if _, isByRef := rw.byRefCaps[base]; !isByRef && !rw.g.internalTemps[base] && !rw.info.NonEscapingAddrVars[base] {
 			rw.info.closureKeepsFrame = true
 		}
 	}
@@ -1394,8 +1554,15 @@ func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
 			unwrapStmtInlCalls(&inits)
 			var kept ir.Nodes
 			for _, st := range inits {
-				if d, ok := st.(*ir.Decl); ok && rw.info.VarFields[d.X.Canonical()] != nil {
-					continue
+				if d, ok := st.(*ir.Decl); ok {
+					c := d.X.Canonical()
+					if fld := rw.info.BoxedVars[c]; fld != nil {
+						kept.Append(rw.emitBoxInit(d.Pos(), fld))
+						continue
+					}
+					if rw.info.VarFields[c] != nil {
+						continue
+					}
 				}
 				kept.Append(edit(st))
 			}
@@ -1460,11 +1627,15 @@ func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
 			return v
 
 		case *ir.Decl:
-			if rw.info.VarFields[v.X.Canonical()] != nil {
+			c := v.X.Canonical()
+			if fld := rw.info.BoxedVars[c]; fld != nil {
+				return rw.emitBoxInit(v.Pos(), fld)
+			}
+			if rw.info.VarFields[c] != nil {
 				return ir.NewBlockStmt(v.Pos(), nil)
 			}
-			if v.X.Canonical().Class == ir.PAUTO && v.X.Canonical().Curfn == rw.info.Orig {
-				v.X = rw.mapStackLocal(v.X.Canonical())
+			if c.Class == ir.PAUTO && c.Curfn == rw.info.Orig {
+				v.X = rw.mapStackLocal(c)
 			}
 			return v
 
@@ -1502,7 +1673,14 @@ func (rw *bodyRewriter) rewriteNode(n ir.Node) ir.Node {
 					for i, n := range v.Body {
 						v.Body[i] = edit(n)
 					}
-					v.Body.Prepend(assignNode(v.Pos(), fieldSel(v.Pos(), rw.fVar, fld), tmp))
+					if bFld := rw.info.BoxedVars[origVar]; bFld != nil {
+						v.Body.Prepend(
+							rw.emitBoxInit(v.Pos(), bFld),
+							assignNode(v.Pos(), typecheck.Expr(ir.NewStarExpr(v.Pos(), fieldSel(v.Pos(), rw.fVar, bFld))), tmp),
+						)
+					} else {
+						v.Body.Prepend(assignNode(v.Pos(), fieldSel(v.Pos(), rw.fVar, fld), tmp))
+					}
 					return v
 				}
 			}
@@ -1559,11 +1737,39 @@ func (rw *bodyRewriter) rebindNestedClosure(clo *ir.Func) {
 	var fCap *ir.Name
 	remap := make(map[*ir.Name]*types.Field)
 	byRefRemap := make(map[*ir.Name]*types.Field)
+	ptrRemap := make(map[*ir.Name]*ir.Name)
+	valRemap := make(map[*ir.Name]*ir.Name)
 
 	for _, cv := range clo.ClosureVars {
 		if cv.Outer != nil && cv.Outer.Curfn == rw.info.Orig {
 			c := cv.Outer.Canonical()
+			if bFld := rw.info.BoxedVars[c]; bFld != nil && clo.OClosure != nil {
+				ptmp := newLocal(rw.rf, clo.Pos(), fmt.Sprintf(".bp%d", rw.tmpSeq), bFld.Type)
+				rw.tmpSeq++
+				clo.OClosure.PtrInit().Append(
+					typecheck.Stmt(ir.NewDecl(clo.Pos(), ir.ODCL, ptmp)),
+					assignNode(clo.Pos(), ptmp, fieldSel(clo.Pos(), rw.fVar, bFld)),
+				)
+				pCap := ir.NewClosureVar(clo.Pos(), clo, ptmp)
+				newCaps = append(newCaps, pCap)
+				ptrRemap[cv.Canonical()] = pCap
+				continue
+			}
 			if fld := rw.info.VarFields[c]; fld != nil {
+				if rw.info.ValCaptureVars[c] && clo.OClosure != nil {
+					if _, isByRef := rw.byRefCaps[c]; !isByRef {
+						vtmp := newLocal(rw.rf, clo.Pos(), fmt.Sprintf(".cv%d", rw.tmpSeq), fld.Type)
+						rw.tmpSeq++
+						clo.OClosure.PtrInit().Append(
+							typecheck.Stmt(ir.NewDecl(clo.Pos(), ir.ODCL, vtmp)),
+							assignNode(clo.Pos(), vtmp, fieldSel(clo.Pos(), rw.fVar, fld)),
+						)
+						vCap := ir.NewClosureVar(clo.Pos(), clo, vtmp)
+						newCaps = append(newCaps, vCap)
+						valRemap[cv.Canonical()] = vCap
+						continue
+					}
+				}
 				if fCap == nil {
 					fCap = ir.NewClosureVar(clo.Pos(), clo, rw.fVar)
 					newCaps = append(newCaps, fCap)
@@ -1583,18 +1789,20 @@ func (rw *bodyRewriter) rebindNestedClosure(clo *ir.Func) {
 	}
 	clo.ClosureParent = rw.rf
 	clo.ClosureVars = newCaps
-	if fCap == nil {
+	if fCap == nil && len(ptrRemap) == 0 && len(valRemap) == 0 {
 		return
 	}
-	rw.info.closureKeepsFrame = true
-	rw.plan.rebindClosureBody(clo, fCap, remap, byRefRemap)
+	if fCap != nil && !rw.info.NonEscapingClosures[clo] {
+		rw.info.closureKeepsFrame = true
+	}
+	rw.plan.rebindClosureBody(clo, fCap, remap, byRefRemap, ptrRemap, valRemap)
 }
 
 // rebindClosureBody rewrites references to rebound captures inside clo and
 // recursively propagates the rebinding into any nested child closures whose
 // ClosureVars captured clo's removed variables (e.g. multi-level closures
 // produced by inlining sync.OnceFunc).
-func (p *Plan) rebindClosureBody(clo *ir.Func, fCap *ir.Name, remap, byRefRemap map[*ir.Name]*types.Field) {
+func (p *Plan) rebindClosureBody(clo *ir.Func, fCap *ir.Name, remap, byRefRemap map[*ir.Name]*types.Field, ptrRemap, valRemap map[*ir.Name]*ir.Name) {
 	rebindChild := func(child *ir.Func) {
 		if child == nil || child.ClosureParent != clo {
 			return
@@ -1603,9 +1811,33 @@ func (p *Plan) rebindClosureBody(clo *ir.Func, fCap *ir.Name, remap, byRefRemap 
 		var childFCap *ir.Name
 		childRemap := make(map[*ir.Name]*types.Field)
 		childByRef := make(map[*ir.Name]*types.Field)
+		childPtrRemap := make(map[*ir.Name]*ir.Name)
+		childPtrCaps := make(map[*ir.Name]*ir.Name)
+		childValRemap := make(map[*ir.Name]*ir.Name)
+		childValCaps := make(map[*ir.Name]*ir.Name)
 		for _, cv := range child.ClosureVars {
 			if cv.Outer != nil && cv.Outer.Curfn == clo {
 				oc := cv.Outer.Canonical()
+				if pCap, ok := ptrRemap[oc]; ok {
+					cp, exists := childPtrCaps[pCap]
+					if !exists {
+						cp = ir.NewClosureVar(child.Pos(), child, pCap)
+						childPtrCaps[pCap] = cp
+						childCaps = append(childCaps, cp)
+					}
+					childPtrRemap[cv.Canonical()] = cp
+					continue
+				}
+				if vCap, ok := valRemap[oc]; ok {
+					vc, exists := childValCaps[vCap]
+					if !exists {
+						vc = ir.NewClosureVar(child.Pos(), child, vCap)
+						childValCaps[vCap] = vc
+						childCaps = append(childCaps, vc)
+					}
+					childValRemap[cv.Canonical()] = vc
+					continue
+				}
 				if fld, ok := byRefRemap[oc]; ok {
 					if childFCap == nil {
 						childFCap = ir.NewClosureVar(child.Pos(), child, fCap)
@@ -1625,11 +1857,11 @@ func (p *Plan) rebindClosureBody(clo *ir.Func, fCap *ir.Name, remap, byRefRemap 
 			}
 			childCaps = append(childCaps, cv)
 		}
-		if childFCap == nil {
+		if childFCap == nil && len(childPtrRemap) == 0 && len(childValRemap) == 0 {
 			return
 		}
 		child.ClosureVars = childCaps
-		p.rebindClosureBody(child, childFCap, childRemap, childByRef)
+		p.rebindClosureBody(child, childFCap, childRemap, childByRef, childPtrRemap, childValRemap)
 	}
 
 	ir.WithFunc(clo, func() {
@@ -1641,6 +1873,12 @@ func (p *Plan) rebindClosureBody(clo *ir.Func, fCap *ir.Name, remap, byRefRemap 
 			switch v := n.(type) {
 			case *ir.Name:
 				c := v.Canonical()
+				if pCap, ok := ptrRemap[c]; ok {
+					return typecheck.Expr(ir.NewStarExpr(v.Pos(), pCap))
+				}
+				if vCap, ok := valRemap[c]; ok {
+					return vCap
+				}
 				if fld, ok := byRefRemap[c]; ok {
 					return typecheck.Expr(ir.NewStarExpr(v.Pos(), fieldSel(v.Pos(), fCap, fld)))
 				}
@@ -1672,6 +1910,7 @@ type nestedClosureRewriter struct {
 	ctxCap      *ir.Name
 	fCap        *ir.Name
 	paramMap    map[*ir.Name]ir.Node
+	boxedCaps   map[*ir.Name]*ir.Name
 	localMap    map[*ir.Name]*ir.Name
 	rewriteRecv bool
 }
@@ -1695,6 +1934,9 @@ func (cr *nestedClosureRewriter) rewrite(n ir.Node) ir.Node {
 			// Note: check v.IsClosureVar() on v itself, because v.Canonical() unwraps to Outer!
 			if v.IsClosureVar() && v.Outer != nil {
 				oc := v.Outer.Canonical()
+				if pCap, ok := cr.boxedCaps[oc]; ok {
+					return typecheck.Expr(ir.NewStarExpr(v.Pos(), pCap))
+				}
 				if fld, ok := cr.parentRW.byRefCaps[oc]; ok {
 					return typecheck.Expr(ir.NewStarExpr(v.Pos(), fieldSel(v.Pos(), cr.fCap, fld)))
 				}

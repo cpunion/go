@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -1356,4 +1357,324 @@ func TestCoroV2MultiAssignTwoPhase(t *testing.T) {
 	runMode("nocoro_noinline", "nocoro", "-l", nil)
 	runMode("coro_inline", "coro", "-m -d=coro=4", []string{"pair"})
 	runMode("coro_noinline", "coro", "-l -d=coro=4", nil)
+}
+
+const stdSoundnessProgram = `package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+)
+
+func writeInlinedHelper(f *os.File, s string) (int, error) {
+	return f.Write([]byte(s))
+}
+
+// Case 1: inlined termIO receiver (os/exec ICE regression)
+func inlinedTermIORecv(f *os.File) string {
+	n, err := writeInlinedHelper(f, "hello-coro")
+	if err != nil {
+		panic(err)
+	}
+	return fmt.Sprintf("io=%d", n)
+}
+
+// Case 2: deferred builtins (go/types defer delete ICE regression + defer recover semantics)
+func deferBuiltins() string {
+	m := map[string]int{"a": 1, "b": 2}
+	ch := make(chan int, 1)
+	func() {
+		defer delete(m, "a")
+		defer close(ch)
+		runtime.Gosched()
+	}()
+	_, okCh := <-ch
+	// defer recover() must NOT recover a panic per Go spec.
+	escaped := false
+	func() {
+		defer func() {
+			if r := recover(); r == "boom-direct" {
+				escaped = true
+			}
+		}()
+		func() {
+			defer recover()
+			runtime.Gosched()
+			panic("boom-direct")
+		}()
+	}()
+	return fmt.Sprintf("del=%d,closed=%v,escaped=%v", len(m), !okCh, escaped)
+}
+
+// Case 3: suspending defer with recover in both plain-body and disqualified parents
+func suspendingDeferRecoverPropagate() string {
+	ch := make(chan bool, 1)
+	done := make(chan struct{})
+	go func() {
+		defer func() {
+			ch <- recover() != nil
+			close(done)
+		}()
+		panic("from-plain-callee")
+	}()
+	<-done
+	got1 := <-ch
+
+	ch2 := make(chan bool, 1)
+	done2 := make(chan struct{})
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		defer func() {
+			ch2 <- recover() != nil
+			close(done2)
+		}()
+		panic("from-disqualified-parent")
+	}()
+	<-done2
+	got2 := <-ch2
+	return fmt.Sprintf("rec1=%v,rec2=%v", got1, got2)
+}
+
+// Case 4: runtime.Caller skip depth preservation (net/http ServeMux.register regression)
+var callerMu sync.Mutex
+
+func recordCaller() string {
+	_, file, _, ok := runtime.Caller(1)
+	callerMu.Lock()
+	defer callerMu.Unlock()
+	if !ok {
+		return "none"
+	}
+	return filepath.Base(file)
+}
+
+func checkCallerDepth() string {
+	return "caller=" + recordCaller()
+}
+
+// Case 5: loop-declared address-taken locals & inlined clone across suspensions (go/types regression)
+func cloneInt(p *int) *int {
+	c := *p
+	return &c
+}
+
+func loopAddrIdentity() string {
+	var ptrs1 []*int
+	for i := range 4 {
+		x := i + 10
+		ptrs1 = append(ptrs1, &x)
+		runtime.Gosched()
+		_ = x
+	}
+	var ptrs2 []*int
+	for i := range 4 {
+		v := i + 20
+		ptrs2 = append(ptrs2, cloneInt(&v))
+		runtime.Gosched()
+	}
+	var defOut []int
+	func() {
+		for i := range 4 {
+			x := i + 30
+			defer func() { defOut = append(defOut, x) }()
+			runtime.Gosched()
+			_ = &x
+		}
+	}()
+	return fmt.Sprintf("p1=%d,%d,%d,%d;p2=%d,%d,%d,%d;d=%d,%d,%d,%d",
+		*ptrs1[0], *ptrs1[1], *ptrs1[2], *ptrs1[3],
+		*ptrs2[0], *ptrs2[1], *ptrs2[2], *ptrs2[3],
+		defOut[0], defOut[1], defOut[2], defOut[3])
+}
+
+// Case 6: Frame-pooling soundness negative tests (escaping ptr, escaping array slice,
+// escaping read-only/mutable closures, non-escaping buffer helper, nil defer panic).
+func escapingPtr(v int) *int {
+	x := v
+	runtime.Gosched()
+	return &x
+}
+
+func escapingArrSlice(b byte) []byte {
+	var a [32]byte
+	a[0] = b
+	a[31] = b ^ 0x5a
+	runtime.Gosched()
+	return a[:]
+}
+
+type boxVal struct{ v int }
+
+func escapingReadOnlyClosure(v int) func() int {
+	c := &boxVal{v: v}
+	runtime.Gosched()
+	return func() int { return c.v }
+}
+
+func escapingMutClosure(v int) func() int {
+	x := v
+	runtime.Gosched()
+	return func() int {
+		x++
+		return x
+	}
+}
+
+func fillSliceHelper(buf []byte, v byte) {
+	runtime.Gosched()
+	for i := range buf {
+		buf[i] = v
+	}
+}
+
+func nonEscapingBuf(v byte) byte {
+	var buf [64]byte
+	fillSliceHelper(buf[:], v)
+	return buf[0] ^ buf[63]
+}
+
+func nilDeferPanics() (panicked bool) {
+	defer func() {
+		if recover() != nil {
+			panicked = true
+		}
+	}()
+	var f func()
+	defer f()
+	runtime.Gosched()
+	return false
+}
+
+func poolingSoundness() string {
+	const N = 200
+	ptrs := make([]*int, N)
+	slices := make([][]byte, N)
+	roClos := make([]func() int, N)
+	mutClos := make([]func() int, N)
+	for i := range N {
+		ptrs[i] = escapingPtr(1000 + i)
+		slices[i] = escapingArrSlice(byte(i))
+		roClos[i] = escapingReadOnlyClosure(2000 + i)
+		mutClos[i] = escapingMutClosure(3000 + i)
+		if nonEscapingBuf(byte(i)) != 0 {
+			panic("nonEscapingBuf mismatch")
+		}
+	}
+	for i := range N {
+		if *ptrs[i] != 1000+i {
+			panic(fmt.Sprintf("ptr[%d]=%d", i, *ptrs[i]))
+		}
+		if slices[i][0] != byte(i) || slices[i][31] != byte(i)^0x5a {
+			panic(fmt.Sprintf("slice[%d]=%v", i, slices[i]))
+		}
+		if got := roClos[i](); got != 2000+i {
+			panic(fmt.Sprintf("roClos[%d]=%d", i, got))
+		}
+		if got := mutClos[i](); got != 3001+i {
+			panic(fmt.Sprintf("mutClos[%d]=%d", i, got))
+		}
+		if got := mutClos[i](); got != 3002+i {
+			panic(fmt.Sprintf("mutClos2[%d]=%d", i, got))
+		}
+	}
+	return fmt.Sprintf("pool=ok,nilDefer=%v", nilDeferPanics())
+}
+
+func main() {
+	tmp := filepath.Join(os.TempDir(), fmt.Sprintf("coro-sound-%d.txt", os.Getpid()))
+	defer os.Remove(tmp)
+	for _, p := range []int{1, 2, 4} {
+		runtime.GOMAXPROCS(p)
+		f, err := os.Create(tmp)
+		if err != nil {
+			panic(err)
+		}
+		ioRes := inlinedTermIORecv(f)
+		f.Close()
+		parts := []string{
+			ioRes,
+			deferBuiltins(),
+			suspendingDeferRecoverPropagate(),
+			checkCallerDepth(),
+			loopAddrIdentity(),
+			poolingSoundness(),
+		}
+		fmt.Println(strings.Join(parts, " | "))
+	}
+}
+`
+
+const stdSoundnessWant = "io=10 | del=1,closed=true,escaped=true | rec1=true,rec2=true | caller=main.go | p1=10,11,12,13;p2=20,21,22,23;d=33,32,31,30 | pool=ok,nilDefer=true"
+
+func TestCoroV2StdSoundnessAndPooling(t *testing.T) {
+	testenv.MustHaveGoBuild(t)
+	dir := t.TempDir()
+	src := filepath.Join(dir, "main.go")
+	if err := os.WriteFile(src, []byte(stdSoundnessProgram), 0644); err != nil {
+		t.Fatal(err)
+	}
+	goBin := testenv.GoToolPath(t)
+	want := strings.Repeat(stdSoundnessWant+"\n", 3)
+
+	loweredFuncs := []string{
+		"deferBuiltins",
+		"loopAddrIdentity",
+		"escapingPtr",
+		"escapingArrSlice",
+		"escapingReadOnlyClosure",
+		"escapingMutClosure",
+		"nonEscapingBuf",
+		"nilDeferPanics",
+	}
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		loweredFuncs = append(loweredFuncs, "inlinedTermIORecv")
+	}
+
+	runMode := func(name, goexp, gcflags string) {
+		t.Run(name, func(t *testing.T) {
+			bin := filepath.Join(dir, "app_"+name)
+			args := []string{"build"}
+			if gcflags != "" {
+				args = append(args, "-gcflags="+gcflags)
+			}
+			args = append(args, "-o", bin, src)
+			cmd := exec.Command(goBin, args...)
+			cmd.Env = append(os.Environ(), "GOEXPERIMENT="+goexp)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("build failed: %v\n%s", err, out)
+			}
+			log := strings.ReplaceAll(string(out), "\r\n", "\n")
+			if goexp == "coro" {
+				for _, fn := range loweredFuncs {
+					if !strings.Contains(log, "coro: func=main."+fn+" effect=may-suspend status=lower") {
+						t.Fatalf("main.%s was not converted to a coroutine state machine:\n%s", fn, log)
+					}
+				}
+				if !strings.Contains(log, "coro: func=main.recordCaller effect=nosuspend status=skip(calls runtime host op)") &&
+					!strings.Contains(log, "coro: func=main.recordCaller effect=may-suspend status=skip(calls runtime host op)") {
+					t.Fatalf("main.recordCaller should be skipped for runtime.Caller:\n%s", log)
+				}
+			}
+			runCmd := exec.Command(bin)
+			runCmd.Env = append(os.Environ(), "GOGC=1")
+			runOut, err := runCmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("run failed: %v\n%s", err, runOut)
+			}
+			if got := strings.ReplaceAll(string(runOut), "\r\n", "\n"); got != want {
+				t.Fatalf("output mismatch:\n--- got ---\n%s--- want ---\n%s", got, want)
+			}
+		})
+	}
+
+	runMode("nocoro_inline", "nocoro", "")
+	runMode("nocoro_noinline", "nocoro", "-l")
+	runMode("coro_inline", "coro", "-d=coro=4")
+	runMode("coro_noinline", "coro", "-l -d=coro=4")
 }

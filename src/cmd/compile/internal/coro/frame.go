@@ -31,7 +31,7 @@ func coroHeaderFields(pos src.XPos) []*types.Field {
 // buildFrame performs backward liveness analysis on cfg and constructs the
 // combined struct{ coroTask; state uint32; params; captures; results; locals; scratch }
 // Go struct type for info.
-func buildFrame(info *FuncInfo, g *funcCFG) {
+func buildFrame(plan *Plan, info *FuncInfo, g *funcCFG) {
 	fn := info.Orig
 	pos := fn.Pos()
 
@@ -88,37 +88,34 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 	setBit := func(bs []uint64, idx int) { bs[idx/64] |= 1 << (uint(idx) % 64) }
 	hasBit := func(bs []uint64, idx int) bool { return bs[idx/64]&(1<<(uint(idx)%64)) != 0 }
 
-	markRead := func(bi int, n ir.Node) {
-		if n == nil {
-			return
+	declBlocks := make([][]int, nVars)
+	intraLoopDecl := make([]bool, nVars)
+
+	markReadName := func(bi int, nm *ir.Name) {
+		if idx := addLocal(nm); idx >= 0 && idx < nVars {
+			if !hasBit(addrDecl[bi], idx) {
+				setBit(addrTouch[bi], idx)
+			}
+			if !hasBit(def[bi], idx) {
+				setBit(use[bi], idx)
+			}
 		}
-		ir.Visit(n, func(x ir.Node) {
-			if nm, ok := x.(*ir.Name); ok {
-				if idx := addLocal(nm); idx >= 0 && idx < nVars {
-					if !hasBit(addrDecl[bi], idx) {
-						setBit(addrTouch[bi], idx)
-					}
-					if !hasBit(def[bi], idx) {
-						setBit(use[bi], idx)
-					}
-				}
-			} else if clo, ok := x.(*ir.ClosureExpr); ok && clo.Func != nil {
-				for _, cv := range clo.Func.ClosureVars {
-					if cv.Outer != nil {
-						if idx := addLocal(cv.Outer); idx >= 0 && idx < nVars {
-							if !hasBit(addrDecl[bi], idx) {
-								setBit(addrTouch[bi], idx)
-							}
-							if !hasBit(def[bi], idx) {
-								setBit(use[bi], idx)
-							}
-						}
-					}
+	}
+	markDecl := func(bi int, n ir.Node, inLoop bool) {
+		if nm, ok := n.(*ir.Name); ok {
+			if idx := addLocal(nm); idx >= 0 && idx < nVars {
+				setBit(addrDecl[bi], idx)
+				setBit(def[bi], idx)
+				declBlocks[idx] = append(declBlocks[idx], bi)
+				if inLoop {
+					intraLoopDecl[idx] = true
 				}
 			}
-		})
+		}
 	}
-	markWrite := func(bi int, n ir.Node) {
+
+	var visitNode func(bi int, n ir.Node, conditional, inLoop bool)
+	markWriteNode := func(bi int, n ir.Node, conditional, inLoop bool) {
 		if n == nil {
 			return
 		}
@@ -127,21 +124,147 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 				if !hasBit(addrDecl[bi], idx) {
 					setBit(addrTouch[bi], idx)
 				}
-				setBit(def[bi], idx)
+				if !conditional {
+					setBit(def[bi], idx)
+				}
 			}
 			return
 		}
 		// Assigning through pointer/index/field reads the base expression.
-		markRead(bi, n)
+		visitNode(bi, n, conditional, inLoop)
 	}
-	markDecl := func(bi int, n ir.Node) {
-		if nm, ok := n.(*ir.Name); ok {
-			if idx := addLocal(nm); idx >= 0 && idx < nVars {
-				setBit(addrDecl[bi], idx)
-				setBit(def[bi], idx)
+	visitNode = func(bi int, n ir.Node, conditional, inLoop bool) {
+		if n == nil {
+			return
+		}
+		switch x := n.(type) {
+		case *ir.Name:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
 			}
+			markReadName(bi, x)
+		case *ir.ClosureExpr:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			if x.Func != nil {
+				for _, cv := range x.Func.ClosureVars {
+					if cv.Outer != nil {
+						markReadName(bi, cv.Outer)
+					}
+				}
+			}
+		case *ir.Decl:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			markDecl(bi, x.X, inLoop)
+		case *ir.AssignStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			visitNode(bi, x.Y, conditional, inLoop)
+			markWriteNode(bi, x.X, conditional, inLoop)
+		case *ir.AssignOpStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			visitNode(bi, x.X, conditional, inLoop)
+			visitNode(bi, x.Y, conditional, inLoop)
+			markWriteNode(bi, x.X, conditional, inLoop)
+		case *ir.AssignListStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			// Phase 1: LHS index/indirection operands and RHS expressions are read
+			// before any plain LHS variable is written.
+			for _, l := range x.Lhs {
+				if l != nil && l.Op() != ir.ONAME {
+					visitNode(bi, l, conditional, inLoop)
+				}
+			}
+			for _, r := range x.Rhs {
+				visitNode(bi, r, conditional, inLoop)
+			}
+			// Phase 2: plain LHS variables are written.
+			for _, l := range x.Lhs {
+				if l != nil && l.Op() == ir.ONAME {
+					markWriteNode(bi, l, conditional, inLoop)
+				}
+			}
+		case *ir.BlockStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			for _, s := range x.List {
+				visitNode(bi, s, conditional, inLoop)
+			}
+		case *ir.InlinedCallExpr:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			for _, s := range x.Body {
+				visitNode(bi, s, conditional, inLoop)
+			}
+			for _, rv := range x.ReturnVars {
+				visitNode(bi, rv, conditional, inLoop)
+			}
+		case *ir.IfStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			visitNode(bi, x.Cond, conditional, inLoop)
+			for _, s := range x.Body {
+				visitNode(bi, s, true, inLoop)
+			}
+			for _, s := range x.Else {
+				visitNode(bi, s, true, inLoop)
+			}
+		case *ir.ForStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			visitNode(bi, x.Cond, true, true)
+			for _, s := range x.Body {
+				visitNode(bi, s, true, true)
+			}
+			visitNode(bi, x.Post, true, true)
+		case *ir.RangeStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			visitNode(bi, x.X, conditional, inLoop)
+			markWriteNode(bi, x.Key, true, true)
+			markWriteNode(bi, x.Value, true, true)
+			for _, s := range x.Body {
+				visitNode(bi, s, true, true)
+			}
+		case *ir.SwitchStmt:
+			for _, init := range n.Init() {
+				visitNode(bi, init, conditional, inLoop)
+			}
+			visitNode(bi, x.Tag, conditional, inLoop)
+			for _, cc := range x.Cases {
+				for _, e := range cc.List {
+					visitNode(bi, e, true, inLoop)
+				}
+				if cc.Var != nil {
+					markDecl(bi, cc.Var, inLoop)
+				}
+				for _, s := range cc.Body {
+					visitNode(bi, s, true, inLoop)
+				}
+			}
+		default:
+			ir.DoChildren(n, func(child ir.Node) bool {
+				visitNode(bi, child, conditional, inLoop)
+				return false
+			})
 		}
 	}
+
+	markRead := func(bi int, n ir.Node) { visitNode(bi, n, false, false) }
+	markWrite := func(bi int, n ir.Node) { markWriteNode(bi, n, false, false) }
 
 	// Record unconditional resume-epilogue writes at the start of their target
 	// resume blocks (BEFORE scanning target's own statements).
@@ -160,6 +283,7 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 				markWrite(ti, t.okDst)
 			}
 		case termIO:
+			markRead(ti, t.ioRecv)
 			if t.ioNDst != nil {
 				markWrite(ti, t.ioNDst)
 			}
@@ -209,7 +333,7 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 
 	for bi, bb := range g.blocks {
 		for _, stmt := range bb.stmts {
-			recordStmtUseDef(bi, stmt, markRead, markWrite, markDecl)
+			visitNode(bi, stmt, false, false)
 		}
 		recordTermUseDef(bi, &bb.term, markRead, markWrite)
 	}
@@ -279,12 +403,107 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 		}
 	}
 
+	// Identify basic blocks that lie on a CFG cycle (loops / backward gotos).
+	inCycle := make([]bool, nBlocks)
+	for start := range nBlocks {
+		visited := make([]bool, nBlocks)
+		stack := append([]*basicBlock(nil), g.blocks[start].succs...)
+		for len(stack) > 0 {
+			cur := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			if cur.id == start {
+				inCycle[start] = true
+				break
+			}
+			if visited[cur.id] {
+				continue
+			}
+			visited[cur.id] = true
+			stack = append(stack, cur.succs...)
+		}
+	}
+	// Promote non-loop PAUTO locals whose interior address (&v or arr[:]) is
+	// passed to a suspension terminator (e.g. `var payload [4096]byte;
+	// readFullTCP(conn, payload[:gotLen])`). Keeping them in the caller's own
+	// pooled frame prevents Go's escape analysis from heap-allocating them per
+	// call when the callee stores the slice/pointer into its own heap frame.
+	promoteTermAddr := func(expr ir.Node) {
+		if expr == nil {
+			return
+		}
+		ir.Visit(expr, func(n ir.Node) {
+			var base *ir.Name
+			switch x := n.(type) {
+			case *ir.AddrExpr:
+				base = frameBaseVar(x.X)
+			case *ir.SliceExpr:
+				if x.X != nil && x.X.Type() != nil && x.X.Type().IsArray() {
+					base = frameBaseVar(x.X)
+				}
+			}
+			if base == nil || g.internalTemps[base] {
+				return
+			}
+			idx, ok := localIdx[base]
+			if !ok || needFrame[idx] || intraLoopDecl[idx] || len(declBlocks[idx]) != 1 {
+				return
+			}
+			if !inCycle[declBlocks[idx][0]] {
+				needFrame[idx] = true
+			}
+		})
+	}
+	for _, bb := range g.blocks {
+		t := &bb.term
+		switch t.kind {
+		case termIO:
+			promoteTermAddr(t.ioRecv)
+			promoteTermAddr(t.ioBuf)
+		case termSync:
+			promoteTermAddr(t.syncRecv)
+		case termAccept:
+			if t.acceptKind != acceptIface {
+				promoteTermAddr(t.acceptRecv)
+			}
+		case termAwait:
+			for i, a := range t.awaitArgs {
+				if plan.samePkgParamDoesNotEscape(t.awaitCallee, i) {
+					promoteTermAddr(a)
+				}
+			}
+		}
+	}
+
+	needBox := make(map[*ir.Name]bool)
+	for i, nm := range locals {
+		if !needFrame[i] || !nm.Addrtaken() || g.internalTemps[nm] || len(declBlocks[i]) == 0 {
+			continue
+		}
+		if intraLoopDecl[i] || len(declBlocks[i]) > 1 {
+			needBox[nm] = true
+			continue
+		}
+		for _, dbi := range declBlocks[i] {
+			if inCycle[dbi] {
+				needBox[nm] = true
+				break
+			}
+		}
+	}
+
+	// Sound non-escaping interior-address & closure-capture analysis:
+	// box escaping PAUTO locals individually and mark provably non-escaping
+	// interior addresses & read-only closure captures so the frame stays pooled.
+	plan.analyzeFrameInteriorEscapes(info, g, locals, needFrame, declBlocks, needBox)
+	plan.analyzeClosureCaptures(info, g, locals, needFrame, declBlocks, inCycle, needBox)
+
 	// 2. Assemble fields of the combined frame struct.
 	fields := coroHeaderFields(pos)
 	stateField := types.NewField(pos, types.LocalPkg.Lookup("_state"), types.Types[types.TUINT32])
 	fields = append(fields, stateField)
 	info.StateField = stateField
 	info.VarFields = make(map[*ir.Name]*types.Field)
+	info.BoxedVars = make(map[*ir.Name]*types.Field)
 
 	fieldSeq := 0
 	addField := func(prefix string, t *types.Type) *types.Field {
@@ -358,8 +577,14 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 		return int(a.Pos().Line()) - int(b.Pos().Line())
 	})
 	for _, nm := range chosen {
-		f := addField("loc", nm.Type())
-		info.VarFields[nm] = f
+		if needBox[nm] {
+			f := addField("box", types.NewPtr(nm.Type()))
+			info.VarFields[nm] = f
+			info.BoxedVars[nm] = f
+		} else {
+			f := addField("loc", nm.Type())
+			info.VarFields[nm] = f
+		}
 	}
 
 	// Scratch fields required by terminators (awaitChild, dynAwait, io, sync, accept, select, chan ok).
@@ -405,53 +630,6 @@ func buildFrame(info *FuncInfo, g *funcCFG) {
 	frameType := types.NewStruct(fields)
 	types.CalcSize(frameType)
 	info.FrameType = frameType
-}
-
-func recordStmtUseDef(bi int, n ir.Node, markRead, markWrite, markDecl func(int, ir.Node)) {
-	if n == nil {
-		return
-	}
-	// Visit any Init statements attached to n first.
-	for _, init := range n.Init() {
-		recordStmtUseDef(bi, init, markRead, markWrite, markDecl)
-	}
-	switch n.Op() {
-	case ir.ODCL:
-		markDecl(bi, n.(*ir.Decl).X)
-	case ir.OAS:
-		as := n.(*ir.AssignStmt)
-		markRead(bi, as.Y)
-		markWrite(bi, as.X)
-	case ir.OASOP:
-		as := n.(*ir.AssignOpStmt)
-		markRead(bi, as.X)
-		markRead(bi, as.Y)
-		markWrite(bi, as.X)
-	case ir.OAS2, ir.OAS2DOTTYPE, ir.OAS2FUNC, ir.OAS2MAPR, ir.OAS2RECV:
-		al := n.(*ir.AssignListStmt)
-		// Phase 1: LHS index/indirection operands and RHS expressions are read
-		// before any plain LHS variable is written.
-		for _, l := range al.Lhs {
-			if l != nil && l.Op() != ir.ONAME {
-				markRead(bi, l)
-			}
-		}
-		for _, r := range al.Rhs {
-			markRead(bi, r)
-		}
-		// Phase 2: plain LHS variables are written.
-		for _, l := range al.Lhs {
-			if l != nil && l.Op() == ir.ONAME {
-				markWrite(bi, l)
-			}
-		}
-	case ir.OBLOCK:
-		for _, s := range n.(*ir.BlockStmt).List {
-			recordStmtUseDef(bi, s, markRead, markWrite, markDecl)
-		}
-	default:
-		markRead(bi, n)
-	}
 }
 
 func recordTermUseDef(bi int, t *blockTerm, markRead, markWrite func(int, ir.Node)) {

@@ -82,6 +82,7 @@ type coroTask struct {
 type coroDeferNode struct {
 	next   *coroDeferNode
 	fn     func()
+	fn1    func(unsafe.Pointer)
 	frame  unsafe.Pointer
 	resume func(unsafe.Pointer) uint8
 }
@@ -96,15 +97,16 @@ type coroPanicState struct {
 const (
 	coroPRunqSize        = 512
 	coroPStealBatch      = 128
-	coroPCacheSlots      = 64
-	coroPCacheProbe      = 4
+	coroPCacheSlots      = 256
+	coroPCacheProbe      = 8
 	coroPCacheSlotCap    = 1024
 	coroPCacheSpillAt    = 128
 	coroPCacheSpillCnt   = 64
-	coroGCacheSlots      = 64
-	coroCacheBudget      = 512 << 10
-	coroCacheCreditChunk = 32 << 10
-	coroCacheCreditHigh  = 64 << 10
+	coroGCacheSlots      = 256
+	coroCacheBudget      = 4 << 20
+	coroCacheCreditChunk = 64 << 10
+	coroCacheCreditHigh  = 128 << 10
+	coroDeferFreeMax     = 64
 	coroUnhostedShards   = 64
 	coroMaxWorkers       = 128
 )
@@ -128,6 +130,8 @@ type coroPState struct {
 
 	cache         [coroPCacheSlots]coroTypeCacheSlot
 	cacheCredit   uintptr // pre-reserved budget bytes owned by this P (zero global atomics on hot path)
+	deferFree     *coroDeferNode
+	deferFreeN    int32
 	cacheNext     uint8
 	runnextStreak uint8
 }
@@ -484,7 +488,9 @@ func coroRecycle(task *coroTask) {
 	if task == nil {
 		return
 	}
-	coroPrepareRecycleIO(task)
+	if task.ioState != nil {
+		coroPrepareRecycleIO(task)
+	}
 	if raceenabled || task.typ == nil || task.flags&coroFlagPooled == 0 {
 		task.ioState = nil
 		if task.flags&coroFlagTracked != 0 {
@@ -494,7 +500,6 @@ func coroRecycle(task *coroTask) {
 	}
 	typ := task.typ
 	base := coroTypeCacheHash(typ) & (coroPCacheSlots - 1)
-	allocSize := coroTypeAllocSize(typ)
 	ioSize := uintptr(0)
 	if task.ioState != nil {
 		ioSize = coroIOAllocSize()
@@ -523,8 +528,12 @@ func coroRecycle(task *coroTask) {
 			emptyIdx = i
 		}
 	}
-	if idx < 0 && emptyIdx >= 0 {
+	var allocSize uintptr
+	if idx >= 0 {
+		allocSize = ps.cache[idx].allocSize
+	} else if emptyIdx >= 0 {
 		idx = emptyIdx
+		allocSize = coroTypeAllocSize(typ)
 		ps.cache[idx].typ = typ
 		ps.cache[idx].allocSize = allocSize
 	}
@@ -574,15 +583,18 @@ func coroRecycle(task *coroTask) {
 	}
 	ps.cacheCredit -= need
 
-	// Clear frame payload while keeping exact GC type safety.
+	// Clear frame payload while keeping exact GC type safety:
+	// only the [hdrSize, typ.PtrBytes) prefix needs pointer write barriers.
 	hdrSize := unsafe.Sizeof(coroTask{})
 	if typ.Size_ > hdrSize {
-		framePtr := add(unsafe.Pointer(task), hdrSize)
-		frameLen := typ.Size_ - hdrSize
 		if typ.PtrBytes > hdrSize {
-			memclrHasPointers(framePtr, frameLen)
+			ptrLen := typ.PtrBytes - hdrSize
+			memclrHasPointers(add(unsafe.Pointer(task), hdrSize), ptrLen)
+			if typ.Size_ > typ.PtrBytes {
+				memclrNoHeapPointers(add(unsafe.Pointer(task), typ.PtrBytes), typ.Size_-typ.PtrBytes)
+			}
 		} else {
-			memclrNoHeapPointers(framePtr, frameLen)
+			memclrNoHeapPointers(add(unsafe.Pointer(task), hdrSize), typ.Size_-hdrSize)
 		}
 	}
 	// Clear task header fields (keeping zeroed ioState if reserved above and
@@ -714,6 +726,8 @@ func coroClearPools() {
 				hasCached = true
 			}
 		}
+		ps.deferFree = nil
+		ps.deferFreeN = 0
 		if !hasCached && ps.runnext.Load() == nil && ps.runqH == ps.runqT && ps.hasWork.Load() == 0 {
 			pp.coro.Store(nil)
 		}
@@ -728,6 +742,8 @@ func coroDrainP(pp *p) {
 	if ps == nil {
 		return
 	}
+	ps.deferFree = nil
+	ps.deferFreeN = 0
 	if ps.cacheCredit > 0 {
 		coroSched.cacheBytes.Add(-ps.cacheCredit)
 		ps.cacheCredit = 0
@@ -1559,16 +1575,71 @@ func coroAwaitFrame(ctx, childFrame unsafe.Pointer, resume func(unsafe.Pointer) 
 	return coroActionSwitch
 }
 
+func coroAllocDeferNode() *coroDeferNode {
+	if !raceenabled {
+		mp := acquirem()
+		if pp := mp.p.ptr(); pp != nil {
+			if ps := pp.coro.Load(); ps != nil && ps.deferFree != nil {
+				d := ps.deferFree
+				ps.deferFree = d.next
+				ps.deferFreeN--
+				d.next = nil
+				releasem(mp)
+				return d
+			}
+		}
+		releasem(mp)
+	}
+	return new(coroDeferNode)
+}
+
+func coroFreeDeferNode(d *coroDeferNode) {
+	if raceenabled || d == nil {
+		return
+	}
+	d.fn = nil
+	d.fn1 = nil
+	d.frame = nil
+	d.resume = nil
+	mp := acquirem()
+	if pp := mp.p.ptr(); pp != nil {
+		if ps := pp.coro.Load(); ps != nil && ps.deferFreeN < coroDeferFreeMax {
+			d.next = ps.deferFree
+			ps.deferFree = d
+			ps.deferFreeN++
+		}
+	}
+	releasem(mp)
+}
+
 // coroDefer pushes a plain deferred closure onto the current task's LIFO stack.
 func coroDefer(ctx unsafe.Pointer, fn func()) {
 	task := (*coroTask)(ctx)
-	task.defers = &coroDeferNode{next: task.defers, fn: fn}
+	d := coroAllocDeferNode()
+	d.next = task.defers
+	d.fn = fn
+	task.defers = d
+}
+
+// coroDefer1 pushes a zero-closure static deferred callback fn(arg) onto the
+// current task's LIFO stack.
+func coroDefer1(ctx unsafe.Pointer, fn func(unsafe.Pointer), arg unsafe.Pointer) {
+	task := (*coroTask)(ctx)
+	d := coroAllocDeferNode()
+	d.next = task.defers
+	d.fn1 = fn
+	d.frame = arg
+	task.defers = d
 }
 
 // coroDeferCoro pushes a lowered coroutine defer onto the current task's LIFO stack.
 func coroDeferCoro(ctx, frame unsafe.Pointer, resume func(unsafe.Pointer) uint8) {
 	task := (*coroTask)(ctx)
-	task.defers = &coroDeferNode{next: task.defers, frame: frame, resume: resume}
+	d := coroAllocDeferNode()
+	d.next = task.defers
+	d.frame = frame
+	d.resume = resume
+	task.defers = d
 }
 
 // coroPanic records a panic payload on the active task and switches to defer unwinding.
@@ -1634,13 +1705,21 @@ func coroRunDefers(task *coroTask) *coroTask {
 				child.flags |= coroFlagUnhostedChild
 			}
 			child.state.Store(coroStateRunning)
+			coroFreeDeferNode(d)
 			return child
 		}
-		if d.fn != nil {
-			// Run plain closure with panic interception so a panic in a defer
-			// replaces task's active panic per Go spec.
-			coroInvokePlainDefer(task, d.fn)
+		if d.fn1 != nil {
+			fn1 := d.fn1
+			arg := d.frame
+			coroFreeDeferNode(d)
+			coroInvokePlainDefer1(task, fn1, arg)
+			continue
 		}
+		fn := d.fn
+		coroFreeDeferNode(d)
+		// Run plain closure with panic interception so a panic in a defer
+		// (including defer of a nil func) replaces task's active panic per Go spec.
+		coroInvokePlainDefer(task, fn)
 	}
 	return nil
 }
@@ -1652,6 +1731,15 @@ func coroInvokePlainDefer(task *coroTask, fn func()) {
 		}
 	}()
 	fn()
+}
+
+func coroInvokePlainDefer1(task *coroTask, fn func(unsafe.Pointer), arg unsafe.Pointer) {
+	defer func() {
+		if r := recover(); r != nil {
+			coroPanic(unsafe.Pointer(task), r)
+		}
+	}()
+	fn(arg)
 }
 
 // coroRunRoot executes a synchronous root coroutine (and its structured await
