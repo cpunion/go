@@ -22,6 +22,7 @@ func TestCoroV2RootReuseAndZeroRetention(t *testing.T) {
 		hdr   runtime.CoroV2Header
 		state uint32
 		in    uint64
+		ptr   *uint64
 		out   uint64
 	}
 	typ := runtime.CoroV2TypeOfForTest(rootFrame{})
@@ -31,13 +32,18 @@ func TestCoroV2RootReuseAndZeroRetention(t *testing.T) {
 			f.state = 1
 			return runtime.CoroV2ActionYieldForTest()
 		}
-		f.out = f.in + 42
+		f.out = f.in + *f.ptr
 		return runtime.CoroV2ActionCompleteForTest()
 	}
+	increment := uint64(42)
 	for i := uint64(0); i < 100; i++ {
 		ptr := runtime.CoroV2AllocForTest(typ)
 		f := (*rootFrame)(ptr)
+		if f.ptr != nil || f.out != 0 {
+			t.Fatalf("round %d: recycled payload is not zero", i)
+		}
 		f.in = i
+		f.ptr = &increment
 		runtime.CoroV2RunFrameForTest(ptr, resume)
 		if f.out != i+42 {
 			t.Fatalf("round %d: got %d want %d", i, f.out, i+42)
