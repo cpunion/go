@@ -409,7 +409,6 @@ func coroAlloc(typ *_type) unsafe.Pointer {
 						task.next = nil
 						task.typ = typ
 						task.flags = (task.flags & coroFlagTracked) | coroFlagPooled
-						task.state.Store(coroStateNew)
 						releasem(mp)
 						if returnGlobal > 0 {
 							coroSched.cacheBytes.Add(-returnGlobal)
@@ -468,7 +467,6 @@ func coroAlloc(typ *_type) unsafe.Pointer {
 			first.next = nil
 			first.typ = typ
 			first.flags = (first.flags & coroFlagTracked) | coroFlagPooled
-			first.state.Store(coroStateNew)
 			releasem(mp)
 			return unsafe.Pointer(first)
 		}
@@ -583,19 +581,16 @@ func coroRecycle(task *coroTask) {
 	}
 	ps.cacheCredit -= need
 
-	// Clear frame payload while keeping exact GC type safety:
-	// only the [hdrSize, typ.PtrBytes) prefix needs pointer write barriers.
+	// Shade old pointers before clearing the entire payload in one pass.
+	// The payload begins inside the allocation, so use the heap bitmap.
+	// The M is pinned here, so GC cannot start between the check and clear.
 	hdrSize := unsafe.Sizeof(coroTask{})
 	if typ.Size_ > hdrSize {
-		if typ.PtrBytes > hdrSize {
-			ptrLen := typ.PtrBytes - hdrSize
-			memclrHasPointers(add(unsafe.Pointer(task), hdrSize), ptrLen)
-			if typ.Size_ > typ.PtrBytes {
-				memclrNoHeapPointers(add(unsafe.Pointer(task), typ.PtrBytes), typ.Size_-typ.PtrBytes)
-			}
-		} else {
-			memclrNoHeapPointers(add(unsafe.Pointer(task), hdrSize), typ.Size_-hdrSize)
+		payload := add(unsafe.Pointer(task), hdrSize)
+		if writeBarrier.enabled && typ.PtrBytes > hdrSize {
+			bulkBarrierPreWrite(uintptr(payload), 0, typ.PtrBytes-hdrSize, nil)
 		}
+		memclrNoHeapPointers(payload, typ.Size_-hdrSize)
 	}
 	// Clear task header fields (keeping zeroed ioState if reserved above and
 	// preserving coroFlagTracked/result across pool reuse for zero hot-path overhead).
@@ -607,6 +602,7 @@ func coroRecycle(task *coroTask) {
 	task.defers = nil
 	task.panicBox = nil
 	task.selectDone.Store(0)
+	// Reset the state before publishing to any cache.
 	task.state.Store(coroStateNew)
 	task.rootSlot.Store(0)
 	if tracked == 0 {
@@ -1832,6 +1828,15 @@ func coroRootStepLoop(root *coroTask, task *coroTask, startTerminal bool) (done 
 			}
 			if task.panicBox != nil && (task.panicBox.active || task.panicBox.goexit) {
 				goto handleTerminal
+			}
+			if task == root {
+				// The calling G still owns this root. Once a root parks,
+				// the worker drives it to completion and wakes the caller.
+				if raceenabled {
+					racereleasemerge(unsafe.Pointer(task))
+				}
+				task.state.Store(coroStateDone)
+				return true, nil, false
 			}
 			task = coroFinishTask(task, root)
 			if task != nil {
